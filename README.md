@@ -2,7 +2,14 @@
 
 Copies a [Navidrome](https://www.navidrome.org) library to a click-wheel iPod over your local network, on Linux. It can reach the server directly or through an SSH tunnel.
 
-**Status:** early. Aimed at the iPod Video (5th and 5.5th generation). Other models are not supported yet.
+It also syncs podcasts and listening positions with [Audiobookshelf](https://www.audiobookshelf.org).
+
+## Before you use it
+
+- **Early and little tested.** It has been used with a single iPod Video 5.5G, on Pop!_OS 24.04. The iPod Video 5G should work but is untested. Other models are not supported yet.
+- **Back up your iPod first** if it holds anything you have nowhere else. wheelsync changes the iPod's database and can delete files.
+- **Largely written with AI.** Most of the code and its review were done by Claude, directed and tried out by a person. No one else has audited it.
+- **Hobby project.** Bug reports are welcome, but no support is promised.
 
 ## Install
 
@@ -11,7 +18,7 @@ You need Rust, `ffmpeg`, `ssh` and `udisksctl`, plus libgpod. On Debian, Ubuntu 
 ```bash
 sudo apt install rustup libgpod-dev ffmpeg
 rustup default stable
-cargo install --path .
+cargo install --locked --git https://github.com/allesgeklaut/wheelsync
 ```
 
 ## Use
