@@ -66,6 +66,8 @@ username = "alice"      # leave out to use an API key instead of a password
 
 With a password, the Audiobookshelf user needs the "Can Download" permission (in Audiobookshelf: Settings, Users, the user).
 
+Episodes that other programs put on the iPod are left alone. The Podcasts screen lists them, and `d` there removes them after asking.
+
 In the terminal interface the Podcasts screen shows what would happen, and Enter there does it. Enter on the Sync screen does it too, before the music. It does not ask about finished episodes leaving the iPod, but says how many beforehand. On the command line:
 
 ```bash

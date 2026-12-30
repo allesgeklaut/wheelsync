@@ -102,6 +102,15 @@ pub struct Position {
     pub finished: bool,
 }
 
+/// An episode that is on the iPod but was not put there by wheelsync.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Other {
+    pub dbid: u64,
+    pub podcast: String,
+    pub title: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
     Finished,
@@ -132,6 +141,8 @@ pub struct Preview {
     pub to_remove: Vec<Removal>,
     /// (podcast, why nothing can be said about it)
     pub unreadable: Vec<(String, String)>,
+    /// Episodes wheelsync did not add. A sync leaves them alone.
+    pub others: Vec<Other>,
     /// The notes on the iPod are out of date, even if nothing else is to be done.
     pub bookkeeping: bool,
 }
@@ -439,7 +450,19 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
         .collect();
     let listings = server.listings(&podcasts)?;
 
-    let mut preview = Preview::default();
+    let mut preview = Preview {
+        others: tracks
+            .iter()
+            .filter(|t| t.marker.is_none() && !records.iter().any(|r| r.dbid == t.dbid))
+            .map(|t| Other {
+                dbid: t.dbid,
+                podcast: t.podcast.clone(),
+                title: t.title.clone(),
+                size: t.size_bytes,
+            })
+            .collect(),
+        ..Preview::default()
+    };
     for title in &options.only {
         if !podcasts.iter().any(|p| key(&p.title) == key(title)) {
             preview

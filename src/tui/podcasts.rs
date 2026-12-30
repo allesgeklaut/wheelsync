@@ -72,6 +72,8 @@ pub struct PodPlan {
     pub finished: usize,
     pub other_removals: usize,
     pub unreadable: usize,
+    /// Episodes that are not from Audiobookshelf (dbids).
+    pub others: Vec<u64>,
 }
 
 impl PodPlan {
@@ -88,6 +90,7 @@ impl PodPlan {
             to_server: preview.to_server.len(),
             to_ipod: preview.to_ipod.len(),
             unreadable: preview.unreadable.len(),
+            others: preview.others.iter().map(|o| o.dbid).collect(),
             ..PodPlan::default()
         };
         plan.positions(
@@ -122,6 +125,21 @@ impl PodPlan {
                 clean(&format!("{}: {}", removal.podcast, removal.title)),
                 why.into(),
             ));
+        }
+        if !preview.others.is_empty() {
+            plan.section(format!(
+                "Not from Audiobookshelf: {}, {}",
+                text::plural(preview.others.len(), "episode"),
+                text::size(preview.others.iter().map(|o| o.size).sum())
+            ));
+        }
+        for other in &preview.others {
+            let name = if other.podcast.is_empty() {
+                clean(&other.title)
+            } else {
+                clean(&format!("{}: {}", other.podcast, other.title))
+            };
+            plan.lines.push(PodLine::Entry(name, text::size(other.size)));
         }
         if !preview.unreadable.is_empty() {
             plan.section("Could not be read".into());

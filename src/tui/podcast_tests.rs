@@ -820,3 +820,38 @@ fn print_podcast_screens() {
     let (mut s, _) = ready(0, Preview::default());
     show("in sync", &mut s);
 }
+
+fn other(dbid: u64) -> podcast_sync::Other {
+    podcast_sync::Other {
+        dbid,
+        podcast: "Attic Radio".into(),
+        title: format!("Tape {dbid}"),
+        size: 40_000_000,
+    }
+}
+
+#[test]
+fn episodes_from_elsewhere_are_listed_and_removed_only_after_a_yes() {
+    let others = Preview { others: vec![other(901), other(902)], ..Default::default() };
+    let (mut s, _) = ready(0, others);
+    assert_eq!(s.home(), Home::InSync, "they are no work for a sync");
+    press(&mut s, KeyCode::Char('2'));
+    for (w, h) in SIZES {
+        says(&mut s, w, h, &["Your podcasts are up to date.", "2 episodes are not from Audiobookshelf"]);
+    }
+    says(&mut s, 120, 35, &["Attic Radio: Tape 901", "Remove others"]);
+
+    assert!(press(&mut s, KeyCode::Char('d')).is_empty());
+    says(&mut s, 80, 24, &["Remove 2 episodes that are not from Audiobookshelf"]);
+    assert!(press(&mut s, KeyCode::Char('n')).is_empty(), "no means no");
+    assert!(!s.busy());
+
+    press(&mut s, KeyCode::Char('d'));
+    let commands = press(&mut s, KeyCode::Char('y'));
+    assert!(matches!(&commands[..], [Command::Remove(ids)] if *ids == [901, 902]), "{commands:?}");
+
+    let (mut s, _) = ready(0, preview());
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('d'));
+    assert!(s.confirm.is_none(), "nothing to remove");
+}

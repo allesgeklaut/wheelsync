@@ -535,6 +535,9 @@ impl State {
                         keys.push(("Enter", "Eject", enter));
                         keys.push(("r", "Check again", ch('r')));
                     }
+                    if self.ipod.is_some() && self.pod_plan().is_some_and(|p| !p.others.is_empty()) {
+                        keys.push(("d", "Remove others", ch('d')));
+                    }
                     if self.ipod.is_some() && (self.has_work(Scope::Podcasts) || !signed_in) {
                         keys.push(("e", "Eject", ch('e')));
                     }
@@ -840,7 +843,7 @@ impl State {
                 screen_text(spin, "closing", "")
             }
             Home::Removing => {
-                w.say("Removing songs from your iPod…", bold());
+                w.say("Removing from your iPod…", bold());
                 w.gap();
                 w.say("Do not unplug the iPod yet.", Style::new());
                 screen_text(spin, "removing", "")
@@ -1765,8 +1768,19 @@ impl State {
                 ),
                 bold(),
             );
-        } else {
+        } else if pods.unreadable > 0 {
             w.say("Some podcasts could not be read", self.bad());
+        } else {
+            w.say("Your podcasts are up to date.", self.good());
+        }
+        if !pods.others.is_empty() {
+            let n = pods.others.len();
+            w.fact(format!(
+                "{} {} not from Audiobookshelf. Press d to remove {}.",
+                plural(n, "episode"),
+                are(n),
+                if n == 1 { "it" } else { "them" }
+            ));
         }
         let has_work = pods.has_work();
         self.say_podcast_changes(&mut w);
@@ -2115,6 +2129,11 @@ impl State {
                     songs(dbids.len())
                 )
             }
+            Question::RemoveOthers(dbids) => format!(
+                "Remove {} that {} not from Audiobookshelf? This cannot be undone.",
+                plural(dbids.len(), "episode"),
+                if dbids.len() == 1 { "is" } else { "are" }
+            ),
             Question::Eject => "Eject the iPod?".into(),
             Question::Quit => "A sync is running. Stop it and quit?".into(),
         };
@@ -2263,7 +2282,7 @@ impl State {
         if self.pod.is_some() {
             lines.extend([
                 ("Podcasts only (screen 2)", ""),
-                ("  Enter, s", "sync just the podcasts"),
+                ("  Enter, s", "sync just the podcasts   d  remove others"),
                 ("Tidy up the iPod (screen 3)", ""),
             ]);
         } else {

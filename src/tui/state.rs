@@ -337,6 +337,8 @@ impl Scroll {
 pub enum Question {
     Sync(Scope),
     Remove { dbids: Vec<u64>, hidden: usize },
+    /// Episodes that are not from Audiobookshelf.
+    RemoveOthers(Vec<u64>),
     Eject,
     Quit,
 }
@@ -917,7 +919,7 @@ impl State {
             }
             Event::Removed(n) => {
                 self.finish(Op::Remove);
-                self.note(false, format!("Removed {} from the iPod.", text::songs(n)));
+                self.note(false, format!("Removed {} from the iPod.", text::plural(n, "item")));
             }
             Event::Ejected => {
                 self.finish(Op::Eject);
@@ -1076,7 +1078,7 @@ impl State {
             if matches!(
                 self.confirm,
                 Some(Confirm {
-                    question: Question::Remove { .. },
+                    question: Question::Remove { .. } | Question::RemoveOthers(_),
                     ..
                 })
             ) {
@@ -1580,6 +1582,13 @@ impl State {
         let link = self.pod.as_ref().map(|p| p.link);
         let commands = match code {
             KeyCode::Char('s') => self.request_sync(Scope::Podcasts),
+            KeyCode::Char('d') => {
+                let others = self.pod_plan().map(|p| p.others.clone()).unwrap_or_default();
+                if self.idle() && self.ipod.is_some() && !others.is_empty() {
+                    self.ask(Question::RemoveOthers(others));
+                }
+                Vec::new()
+            }
             KeyCode::Enter if !self.fresh_enter => Vec::new(),
             KeyCode::Enter => {
                 if self.busy() || self.dead {
@@ -1840,7 +1849,9 @@ impl State {
             Question::Quit => self.start_quit(),
             _ if !self.idle() => {}
             Question::Sync(scope) => return self.start_sync(scope),
-            Question::Remove { dbids, .. } => return self.send(Op::Remove, Command::Remove(dbids)),
+            Question::Remove { dbids, .. } | Question::RemoveOthers(dbids) => {
+                return self.send(Op::Remove, Command::Remove(dbids))
+            }
             Question::Eject => return self.send(Op::Eject, Command::Eject),
         }
         Vec::new()

@@ -491,6 +491,15 @@ fn preview_lines(preview: &Preview) -> Vec<String> {
         };
         lines.push(clean(&format!("- {} - {} ({why})", r.podcast, r.title)));
     }
+    if !preview.others.is_empty() {
+        lines.push(format!(
+            "Not from Audiobookshelf ({}), left alone. To remove them, press d on the Podcasts screen of wheelsync:",
+            preview.others.len()
+        ));
+    }
+    for o in &preview.others {
+        lines.push(clean(&format!("  {} - {} ({})", o.podcast, o.title, size(o.size))));
+    }
     for (podcast, error) in &preview.unreadable {
         lines.push(clean(&format!("! {podcast}: {error}")));
     }

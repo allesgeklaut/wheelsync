@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use wheelsync::app::{worker_with, Command, Event, Hooks, Login, Outcome, Scope};
 use wheelsync::config;
 use wheelsync::device::Device;
-use wheelsync::ipod::testing;
+use wheelsync::ipod::{testing, Ipod};
 
 const SONGS: usize = 3;
 const EPISODES: usize = 2;
@@ -435,4 +435,34 @@ fn without_the_section_nothing_changes() {
     assert!(done.podcasts.is_none());
     assert_eq!(music_added(done), SONGS);
     assert_eq!(last_plan(&events), (0, 0));
+}
+
+#[test]
+fn an_episode_from_elsewhere_survives_a_sync_and_can_be_removed() {
+    let rig = Rig::new();
+    let (music, podcasts) = (music_server(), podcast_server(Arc::default()));
+    rig.run(music, Some(podcasts), KEY, SYNC);
+    // Another program's episode: of the podcast kind, without our marker.
+    let mut ipod = Ipod::open(&rig.mount(), Some("video-5.5g")).unwrap();
+    let foreign = ipod.tracks()[0].dbid;
+    testing::set_int(&mut ipod, foreign, "mediatype", 4);
+    ipod.save().unwrap();
+    drop(ipod);
+    let others = |events: &[Event]| -> Vec<u64> {
+        let last = events.iter().rev().find_map(|e| match e {
+            Event::Podcasts(Some(preview)) => Some(preview),
+            _ => None,
+        });
+        last.unwrap().others.iter().map(|o| o.dbid).collect()
+    };
+
+    let events = rig.run(music, Some(podcasts), KEY, &[Command::Sync(Scope::Podcasts)]);
+    assert_eq!(others(&events), [foreign], "a sync leaves it alone");
+
+    let events = rig.run(music, Some(podcasts), KEY, &[Command::Remove(vec![foreign])]);
+    assert!(events.iter().any(|e| matches!(e, Event::Removed(1))));
+    assert!(others(&events).is_empty());
+    let left = Ipod::open(&rig.mount(), Some("video-5.5g")).unwrap().episodes();
+    assert_eq!(left.len(), EPISODES);
+    assert!(left.iter().all(|e| e.marker.is_some() && !e.damaged));
 }
