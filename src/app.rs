@@ -1,0 +1,626 @@
+//! Background worker behind the TUI. It alone owns the tunnel, the clients and the iPod.
+//!
+//! Music (Navidrome) and podcasts (Audiobookshelf) share the SSH connection and the
+//! open iPod, but each has its own login, its own messages and its own failures.
+use crate::audiobookshelf;
+use crate::config::{Audiobookshelf, Config};
+use crate::device::{self, Device, Space};
+use crate::ipod::Ipod;
+use crate::model::{IpodTrack, ServerTrack};
+use crate::plan::{self, Plan};
+use crate::podcast_sync;
+use crate::secrets::{self, Secret};
+use crate::subsonic::{Client, WrongLogin};
+use crate::sync::{self, Progress, Report};
+use crate::tunnel::{self, Auth, Routes, TunnelError};
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+/// A password, or an API key, that the worker may ask for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Login {
+    Ssh,
+    Navidrome,
+    /// `user` is `None` when an API key is wanted.
+    Audiobookshelf { user: Option<String> },
+}
+
+/// What a sync copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Everything,
+    Podcasts,
+    Music,
+}
+
+/// TUI to worker.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Connect to the servers and compare. Also used to retry.
+    Connect,
+    /// Answer to `Event::NeedPassword`.
+    Password { which: Login, value: String, remember: bool },
+    /// Look for the iPod, mount it if necessary, read its tracks.
+    OpenIpod,
+    /// Podcasts first (positions, removals, episodes), then new songs, damaged ones
+    /// and missing covers. Removes no songs.
+    Sync(Scope),
+    /// Remove these tracks (by dbid) from the iPod. The TUI has already confirmed.
+    Remove(Vec<u64>),
+    Eject,
+    Quit,
+}
+
+/// How a sync went. `None`: that part was not run.
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    pub podcasts: Option<Result<podcast_sync::Report, String>>,
+    pub music: Option<Result<Report, String>>,
+}
+
+/// Worker to TUI.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// Short status line, e.g. "Opening tunnel to musicbox".
+    Status(String),
+    /// `retry` is true if the previous password was refused.
+    NeedPassword { which: Login, retry: bool },
+    Connected { server_tracks: usize },
+    Ipod { name: String, model: String, space: Space, tracks: Vec<IpodTrack> },
+    /// Sent whenever server and iPod are both known, and again after changes.
+    Plan {
+        /// New songs and replacements for damaged ones.
+        to_add: Vec<ServerTrack>,
+        /// How many of `to_add` replace a damaged copy.
+        damaged: usize,
+        matched: usize,
+        /// Songs on the iPod that a sync will give their missing cover.
+        missing_covers: usize,
+        only_on_ipod: Vec<IpodTrack>,
+    },
+    /// Sent first of all, and only if the config has an `[audiobookshelf]` section.
+    PodcastsConfigured,
+    /// The podcasts are being looked at again; `Podcasts` or `PodcastsFailed` follows.
+    PodcastsChecking,
+    /// What a podcast sync would do. `None`: signed in, but there is no iPod to compare.
+    Podcasts(Option<podcast_sync::Preview>),
+    /// The podcast server cannot be used; the music is not affected.
+    PodcastsFailed(String),
+    PodcastProgress(podcast_sync::Progress),
+    /// Progress of the music.
+    Progress(Progress),
+    SyncDone(Outcome),
+    Removed(usize),
+    Ejected,
+    /// The current operation failed; the worker stays usable.
+    Error(String),
+}
+
+/// Finds the iPod and says where it is mounted.
+type Finder = Box<dyn Fn(&Config) -> Result<(Device, PathBuf)> + Send>;
+
+/// What the worker takes from the computer it runs on. Only tests change the default.
+#[doc(hidden)]
+pub struct Hooks {
+    pub find_ipod: Finder,
+    /// Read and write stored passwords.
+    pub keyring: bool,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self { find_ipod: Box::new(find_ipod), keyring: true }
+    }
+}
+
+/// Run until `Command::Quit` or the TUI hangs up. `cancel` is set by the TUI during a sync.
+pub fn worker(config: Config, commands: Receiver<Command>, events: Sender<Event>, cancel: Arc<AtomicBool>) {
+    worker_with(config, commands, events, cancel, Hooks::default());
+}
+
+#[doc(hidden)]
+pub fn worker_with(
+    config: Config,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    hooks: Hooks,
+) {
+    let mut worker = Worker {
+        config,
+        events,
+        cancel,
+        hooks,
+        ssh: Credential::default(),
+        navidrome: Credential::default(),
+        audiobookshelf: Credential::default(),
+        device: None,
+        ipod: None,
+        routes: None,
+        reconnect: false,
+        client: None,
+        server: None,
+        podcasts: None,
+    };
+    if worker.config.audiobookshelf.is_some() {
+        worker.send(Event::PodcastsConfigured);
+    }
+    while let Ok(command) = commands.recv() {
+        if matches!(command, Command::Quit) {
+            break;
+        }
+        if let Err(error) = worker.handle(command) {
+            worker.send(Event::Error(format!("{error:#}")));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Credential {
+    value: Option<String>,
+    /// Store in the keyring once the server has accepted it.
+    remember: bool,
+    keyring_checked: bool,
+}
+
+struct Worker {
+    config: Config,
+    events: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+    hooks: Hooks,
+    ssh: Credential,
+    navidrome: Credential,
+    audiobookshelf: Credential,
+    device: Option<Device>,
+    ipod: Option<Ipod>,
+    /// To the music server, and to Audiobookshelf if it is configured.
+    routes: Option<Routes>,
+    /// A server could not be reached: the tunnel may be dead, so open a new one.
+    reconnect: bool,
+    client: Option<Client>,
+    server: Option<Vec<ServerTrack>>,
+    /// Signed in to Audiobookshelf.
+    podcasts: Option<audiobookshelf::Client>,
+}
+
+impl Worker {
+    fn send(&self, event: Event) {
+        // A closed channel means the TUI is gone; `commands.recv` ends the loop.
+        let _ = self.events.send(event);
+    }
+
+    fn status(&self, text: impl Into<String>) {
+        self.send(Event::Status(text.into()));
+    }
+
+    fn handle(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Connect => self.connect(),
+            Command::Password { which, value, remember } => {
+                let credential = self.credential(&which);
+                credential.value = Some(value);
+                credential.remember = remember;
+                // Only the side that asked, so that the other one is left in peace.
+                match which {
+                    _ if self.routes.is_none() => self.connect(),
+                    Login::Ssh => self.connect(),
+                    Login::Navidrome => self.connect_music(),
+                    Login::Audiobookshelf { .. } => {
+                        self.connect_podcasts();
+                        Ok(())
+                    }
+                }
+            }
+            Command::OpenIpod => self.open_ipod(),
+            Command::Sync(scope) => self.sync(scope),
+            Command::Remove(ids) => self.remove(&ids),
+            Command::Eject => self.eject(),
+            Command::Quit => Ok(()),
+        }
+    }
+
+    fn credential(&mut self, which: &Login) -> &mut Credential {
+        match which {
+            Login::Ssh => &mut self.ssh,
+            Login::Navidrome => &mut self.navidrome,
+            Login::Audiobookshelf { .. } => &mut self.audiobookshelf,
+        }
+    }
+
+    fn load_stored(&self, which: &Login) -> Result<Option<String>> {
+        let server = &self.config.server;
+        match (which, &self.config.audiobookshelf) {
+            (Login::Ssh, _) => secrets::load(Secret::Ssh, server),
+            (Login::Navidrome, _) => secrets::load(Secret::Navidrome, server),
+            (Login::Audiobookshelf { .. }, Some(abs)) => secrets::load_audiobookshelf(server, abs),
+            (Login::Audiobookshelf { .. }, None) => Ok(None),
+        }
+    }
+
+    fn store(&self, which: &Login, value: &str) -> Result<()> {
+        let server = &self.config.server;
+        match (which, &self.config.audiobookshelf) {
+            (Login::Ssh, _) => secrets::store(Secret::Ssh, server, value),
+            (Login::Navidrome, _) => secrets::store(Secret::Navidrome, server, value),
+            (Login::Audiobookshelf { .. }, Some(abs)) => secrets::store_audiobookshelf(server, abs, value),
+            (Login::Audiobookshelf { .. }, None) => Ok(()),
+        }
+    }
+
+    /// The password typed this session, else the stored one. The keyring is asked once.
+    fn password(&mut self, which: &Login) -> Option<String> {
+        let keyring = self.hooks.keyring;
+        let credential = self.credential(which);
+        if credential.value.is_none() && !credential.keyring_checked && keyring {
+            credential.keyring_checked = true;
+            match self.load_stored(which) {
+                Ok(found) => self.credential(which).value = found,
+                Err(error) => self.status(format!("Keyring not available: {error:#}")),
+            }
+        }
+        self.credential(which).value.clone()
+    }
+
+    fn accepted(&mut self, which: &Login) {
+        if !std::mem::take(&mut self.credential(which).remember) || !self.hooks.keyring {
+            return;
+        }
+        let Some(value) = self.credential(which).value.clone() else { return };
+        match self.store(which, &value) {
+            Ok(()) => self.status("Password stored in the system keyring"),
+            Err(error) => self.status(format!("Password not stored: {error:#}")),
+        }
+    }
+
+    fn need_password(&mut self, which: Login, retry: bool) {
+        let credential = self.credential(&which);
+        credential.value = None;
+        credential.remember = false;
+        self.send(Event::NeedPassword { which, retry });
+    }
+
+    /// Both servers, one after the other. What goes wrong with one is reported for
+    /// that one, and the other is still tried.
+    fn connect(&mut self) -> Result<()> {
+        self.client = None;
+        self.podcasts = None;
+        if std::mem::take(&mut self.reconnect) {
+            self.routes = None;
+        }
+        if self.routes.is_none() {
+            match self.open_routes() {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    if self.config.audiobookshelf.is_some() {
+                        self.send(Event::PodcastsFailed(format!("{error:#}")));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        // Sent here, before the podcasts, so that it is not taken for their failure.
+        if let Err(error) = self.connect_music() {
+            self.send(Event::Error(format!("{error:#}")));
+        }
+        self.connect_podcasts();
+        Ok(())
+    }
+
+    fn base_url(&self, index: usize) -> Result<String> {
+        let routes = self.routes.as_ref().context("there is no way to the server yet")?;
+        routes.base_urls().get(index).cloned().context("there is no way to the server")
+    }
+
+    fn connect_music(&mut self) -> Result<()> {
+        self.client = None;
+        let base_url = self.base_url(0)?;
+        let Some(password) = self.password(&Login::Navidrome) else {
+            self.need_password(Login::Navidrome, false);
+            return Ok(());
+        };
+        self.status("Logging in to the music server");
+        let client = Client::new(&base_url, &self.config.server.username, password);
+        if let Err(error) = client.ping() {
+            if error.is::<WrongLogin>() {
+                self.need_password(Login::Navidrome, true);
+                return Ok(());
+            }
+            self.reconnect = true;
+            return Err(error);
+        }
+        self.accepted(&Login::Navidrome);
+        self.status("Reading the server's library");
+        let tracks = client.all_tracks()?;
+        self.send(Event::Connected { server_tracks: tracks.len() });
+        self.server = Some(tracks);
+        self.client = Some(client);
+        self.send_plan();
+        Ok(())
+    }
+
+    /// Does nothing unless Audiobookshelf is configured. Reports for itself.
+    fn connect_podcasts(&mut self) {
+        let Some(Audiobookshelf { username, .. }) = self.config.audiobookshelf.clone() else { return };
+        self.podcasts = None;
+        let base_url = match self.base_url(1) {
+            Ok(url) => url,
+            Err(error) => return self.send(Event::PodcastsFailed(format!("{error:#}"))),
+        };
+        let which = Login::Audiobookshelf { user: username.clone() };
+        let Some(secret) = self.password(&which) else {
+            return self.need_password(which, false);
+        };
+        self.status("Logging in to Audiobookshelf");
+        let credentials = match username {
+            Some(username) => audiobookshelf::Credentials::Password { username, password: secret },
+            None => audiobookshelf::Credentials::ApiKey(secret),
+        };
+        let client = audiobookshelf::Client::new(&base_url, credentials);
+        match client.check() {
+            Ok(()) => {
+                self.accepted(&which);
+                self.podcasts = Some(client);
+                self.check_podcasts();
+            }
+            Err(error) if error.is::<audiobookshelf::WrongLogin>() => self.need_password(which, true),
+            Err(error) => {
+                self.reconnect = true;
+                self.send(Event::PodcastsFailed(format!("{error:#}")));
+            }
+        }
+    }
+
+    /// Ask the server what a podcast sync would do. Changes nothing.
+    fn check_podcasts(&mut self) {
+        let (Some(abs), Some(client)) = (&self.config.audiobookshelf, &self.podcasts) else { return };
+        let Some(ipod) = &self.ipod else {
+            return self.send(Event::Podcasts(None));
+        };
+        self.status("Reading the podcasts");
+        let options = podcast_sync::Options::new(abs, self.config.sync.artwork);
+        match podcast_sync::check(client, ipod, &options) {
+            Ok(prepared) => self.send(Event::Podcasts(Some(prepared.preview))),
+            Err(error) => self.send(Event::PodcastsFailed(format!("{error:#}"))),
+        }
+    }
+
+    /// `Ok(false)` if a password is needed first.
+    fn open_routes(&mut self) -> Result<bool> {
+        let server = self.config.server.clone();
+        let mut targets = vec![(server.host.clone(), server.port)];
+        if let Some(abs) = &self.config.audiobookshelf {
+            targets.push(abs.target(&server));
+        }
+        let typed = self.ssh.value.is_some();
+        if let Some(host) = &server.ssh_host {
+            self.status(format!("Opening tunnel to {host}"));
+        }
+        let mut result = match self.ssh.value.clone() {
+            Some(password) => tunnel::open_many(&server, &targets, Auth::Password(password)),
+            None => tunnel::open_many(&server, &targets, Auth::KeyOnly),
+        };
+        let mut used_password = typed;
+        if !typed && matches!(result, Err(TunnelError::AuthFailed)) {
+            if let Some(password) = self.password(&Login::Ssh) {
+                used_password = true;
+                result = tunnel::open_many(&server, &targets, Auth::Password(password));
+            }
+        }
+        match result {
+            Ok(routes) => {
+                self.routes = Some(routes);
+                if used_password {
+                    self.accepted(&Login::Ssh);
+                }
+                Ok(true)
+            }
+            Err(TunnelError::AuthFailed) => {
+                self.need_password(Login::Ssh, used_password);
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn open_ipod(&mut self) -> Result<()> {
+        self.ipod = None;
+        self.device = None;
+        let (device, mount) = (self.hooks.find_ipod)(&self.config)?;
+        let ipod = Ipod::open(&mount, self.config.ipod.model.as_deref())?;
+        self.device = Some(device);
+        self.ipod = Some(ipod);
+        self.send_ipod()?;
+        self.send_plan();
+        Ok(())
+    }
+
+    /// After a step failed, memory and disk may disagree: read the iPod again.
+    fn reopen_ipod(&mut self) {
+        if let Err(error) = self.open_ipod() {
+            self.status(format!("Could not reopen the iPod: {error:#}"));
+        }
+    }
+
+    fn mount(&self) -> Result<PathBuf> {
+        self.device.as_ref().and_then(|d| d.mount.clone()).context("no iPod is open")
+    }
+
+    fn send_ipod(&self) -> Result<()> {
+        let (Some(ipod), Some(device)) = (&self.ipod, &self.device) else { return Ok(()) };
+        self.send(Event::Ipod {
+            name: device.label.clone(),
+            model: ipod.model_name(),
+            space: device::space(&self.mount()?)?,
+            tracks: ipod.tracks(),
+        });
+        Ok(())
+    }
+
+    fn plan(&self) -> Option<Plan> {
+        let (Some(server), Some(ipod)) = (&self.server, &self.ipod) else { return None };
+        let mut plan = plan::build(server.clone(), ipod.tracks());
+        if !self.config.sync.artwork {
+            plan.missing_covers.clear();
+        }
+        Some(plan)
+    }
+
+    fn send_plan(&self) {
+        if let Some(plan) = self.plan() {
+            self.send(Event::Plan {
+                to_add: plan.to_add,
+                damaged: plan.replace.len(),
+                matched: plan.matched.len(),
+                missing_covers: plan.missing_covers.len(),
+                only_on_ipod: plan.only_on_ipod,
+            });
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Podcasts first: listening positions are the most valuable and the quickest.
+    fn sync(&mut self, scope: Scope) -> Result<()> {
+        let ipod = self.ipod.is_some();
+        let podcasts = ipod && scope != Scope::Music && self.podcasts.is_some();
+        let music = ipod && scope != Scope::Podcasts && self.client.is_some() && self.server.is_some();
+        if !podcasts && !music {
+            bail!("connect the iPod and the server first");
+        }
+        let mut outcome = Outcome::default();
+        let mut usable = true;
+        if podcasts {
+            let result = self.sync_podcasts();
+            usable = self.after_podcasts(&result);
+            outcome.podcasts = Some(result.map_err(|error| format!("{error:#}")));
+        }
+        if music && usable && !self.cancelled() {
+            match self.sync_music() {
+                Ok(report) => outcome.music = Some(Ok(report)),
+                Err(error) => {
+                    self.reopen_ipod();
+                    if !podcasts {
+                        return Err(error);
+                    }
+                    outcome.music = Some(Err(format!("{error:#}")));
+                }
+            }
+        }
+        if self.podcasts.is_none() {
+            self.send(Event::SyncDone(outcome));
+            self.send_ipod()?;
+            self.send_plan();
+            return Ok(());
+        }
+        // Read everything again first, so that the result can be acted on at once.
+        if let Err(error) = self.send_ipod() {
+            self.status(format!("Could not read the iPod: {error:#}"));
+        }
+        self.send_plan();
+        self.check_podcasts();
+        self.send(Event::SyncDone(outcome));
+        Ok(())
+    }
+
+    fn sync_podcasts(&mut self) -> Result<podcast_sync::Report> {
+        let abs = self.config.audiobookshelf.as_ref().context("podcasts are not configured")?;
+        let client = self.podcasts.as_ref().context("not signed in to Audiobookshelf")?;
+        let ipod = self.ipod.as_mut().context("no iPod is open")?;
+        let options = podcast_sync::Options::new(abs, self.config.sync.artwork);
+        // Looked at again: listening may have gone on since the screen was drawn.
+        let prepared = podcast_sync::check(client, ipod, &options)?;
+        let events = self.events.clone();
+        podcast_sync::run(&prepared, client, ipod, &self.cancel, &mut |progress| {
+            let _ = events.send(Event::PodcastProgress(progress));
+        })
+    }
+
+    /// Reads the iPod again if need be. False if nothing more should be written to it.
+    fn after_podcasts(&mut self, result: &Result<podcast_sync::Report>) -> bool {
+        // The names `podcast_sync` gives to what goes wrong with the iPod itself.
+        let broken = match result {
+            Ok(report) => report.failed.iter().any(|(name, why)| {
+                name == "Saving the iPod database"
+                    || name == "Saving the podcast state"
+                    || (name == "Sync stopped early" && why.contains("gone or read-only"))
+            }),
+            Err(error) => sync::broken(error) == Some(sync::Broken::Unusable),
+        };
+        if broken || result.is_err() {
+            self.reopen_ipod();
+        }
+        !broken && self.ipod.as_ref().is_some_and(|ipod| ipod.check_writable().is_ok())
+    }
+
+    fn sync_music(&mut self) -> Result<Report> {
+        // Built now, so it knows what the podcasts have changed.
+        let plan = self.plan().context("connect the iPod and the server first")?;
+        let (Some(client), Some(ipod)) = (&self.client, &mut self.ipod) else {
+            return Err(anyhow!("connect the iPod and the server first"));
+        };
+        let events = self.events.clone();
+        sync::run(&plan, false, client, ipod, &self.config.sync, &self.cancel, &mut |progress| {
+            let _ = events.send(Event::Progress(progress));
+        })
+    }
+
+    fn remove(&mut self, ids: &[u64]) -> Result<()> {
+        let ipod = self.ipod.as_mut().context("no iPod is open")?;
+        let result = ids.iter().try_for_each(|id| ipod.remove(*id)).and_then(|()| ipod.save());
+        if let Err(error) = result {
+            self.reopen_ipod();
+            return Err(error);
+        }
+        // Said before `Removed`, so that the interface does not look idle in between.
+        if self.podcasts.is_some() {
+            self.send(Event::PodcastsChecking);
+        }
+        self.send(Event::Removed(ids.len()));
+        self.send_ipod()?;
+        self.send_plan();
+        self.check_podcasts();
+        Ok(())
+    }
+
+    fn eject(&mut self) -> Result<()> {
+        self.ipod = None;
+        let device = self.device.take().context("no iPod is open")?;
+        if let Err(error) = device::eject(&device) {
+            // Still connected, for example because another program is using it.
+            self.reopen_ipod();
+            return Err(error);
+        }
+        self.send(Event::Ejected);
+        Ok(())
+    }
+}
+
+/// The one connected iPod, mounted if necessary and writable.
+pub fn find_ipod(config: &Config) -> Result<(Device, PathBuf)> {
+    let mut devices = device::list()?;
+    if let Some(wanted) = &config.ipod.mount {
+        devices.retain(|d| d.mount.as_deref() == Some(wanted));
+        if devices.is_empty() {
+            bail!("no iPod is mounted at {}", wanted.display());
+        }
+    }
+    if devices.len() > 1 {
+        bail!("more than one iPod is connected: unplug one, or set ipod.mount in the config");
+    }
+    let mut device = devices.pop().context("no iPod found: is it plugged in?")?;
+    let mount = device::mount(&device)?;
+    if let Some(now) = device::list()?.into_iter().find(|d| d.partition == device.partition) {
+        device = now;
+    }
+    if device.read_only {
+        bail!("the iPod is mounted read-only: eject it, plug it in again and retry");
+    }
+    device.mount = Some(mount.clone());
+    Ok((device, mount))
+}

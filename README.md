@@ -1,0 +1,103 @@
+# wheelsync
+
+Copies a [Navidrome](https://www.navidrome.org) library to a click-wheel iPod over your local network, on Linux. It can reach the server directly or through an SSH tunnel.
+
+**Status:** early. Aimed at the iPod Video (5th and 5.5th generation). Other models are not supported yet.
+
+## Install
+
+You need Rust, `ffmpeg`, `ssh` and `udisksctl`, plus libgpod. On Debian, Ubuntu and Pop!_OS:
+
+```bash
+sudo apt install rustup libgpod-dev ffmpeg
+rustup default stable
+cargo install --path .
+```
+
+## Use
+
+```bash
+wheelsync init      # write an example config, then edit it
+wheelsync plan      # show what would be copied; changes nothing
+wheelsync sync      # copy missing songs
+wheelsync           # open the terminal interface
+wheelsync podcasts  # podcasts and listening positions, see below
+wheelsync eject     # before you unplug the iPod
+```
+
+Try a few songs first: `wheelsync sync --limit 5`.
+
+## Terminal interface
+
+Run `wheelsync` with nothing after it. The first screen says what is waiting and Enter copies it: podcasts first, then new songs, then missing covers. The key bar at the bottom shows what works right now, and `?` explains the rest.
+
+| Screen | What it is for |
+| --- | --- |
+| Sync | Copy everything that is new. ↓ looks through the new songs. |
+| Podcasts | What a podcast sync will do: listening positions, new episodes, episodes leaving and why. Enter syncs only the podcasts. |
+| iPod | Browse the iPod, find songs (`/`), mark them (Space) and remove them (`d`). |
+| History | What happened since the program started. |
+
+Switch screens with the number keys, Tab or the mouse. `c` stops a sync and keeps what was copied, `r` checks again, `e` ejects, `q` quits. The Podcasts screen is there only if podcasts are set up (below); without it the iPod is screen 2 and History screen 3.
+
+Without `[audiobookshelf]` nothing about podcasts appears. With it, a problem on one side does not hold up the other: if Audiobookshelf is down or you skip its password, the music is still copied, and the other way round.
+
+## What it does to your iPod
+
+- It only adds songs. Removing songs that are not on the server needs `sync --delete`, or a choice in the interface, and is confirmed first.
+- It repairs what is broken: a song whose file is missing or cut short is copied again, keeping its rating, play count and playlists, and a song without a cover gets one.
+- Before writing, it copies the song database to `iTunesDB.wheelsync-backup` next to the original. This does not back up the music itself.
+- Files the iPod cannot play, such as FLAC or 24-bit audio, are converted.
+
+## Podcasts
+
+wheelsync copies episodes from [Audiobookshelf](https://www.audiobookshelf.org) to the iPod's Podcasts menu, and carries your listening position both ways.
+
+Add a section to the config file. The server is reached the same way as the music server (through the same SSH tunnel, or directly), and the music server does not have to be running.
+
+```toml
+[audiobookshelf]
+port = 13378
+# host = "127.0.0.1"    # default: the [server] host
+username = "alice"      # leave out to use an API key instead of a password
+# episodes = 5          # newest unfinished episodes per podcast
+# podcasts = ["Title"]  # default: all
+```
+
+With a password, the Audiobookshelf user needs the "Can Download" permission (in Audiobookshelf: Settings, Users, the user).
+
+In the terminal interface the Podcasts screen shows what would happen, and Enter there does it. Enter on the Sync screen does it too, before the music. It does not ask about finished episodes leaving the iPod, but says how many beforehand. On the command line:
+
+```bash
+wheelsync podcasts --dry-run    # show what would happen; changes nothing
+wheelsync podcasts --limit 1    # copy one episode, remove none
+wheelsync podcasts              # the whole thing, after asking
+```
+
+Run it after you have listened, before you listen somewhere else.
+
+**What goes onto the iPod**
+
+- The newest unfinished episodes of each podcast, 5 unless you say otherwise. An episode you have begun stays until it is finished, even when newer ones arrive.
+- Finished episodes are removed from the iPod, as are ones you have not begun once newer ones push them out, and ones deleted on the server.
+- Files the iPod cannot play (Opus, Ogg, FLAC and so on) are converted to AAC 128 kbit/s. Hours of audio take minutes to convert.
+- If the iPod is full, you are told. Nothing unfinished is removed to make room.
+
+**Listening positions**
+
+- An episode counts as finished when you play it to its end (less than 10 seconds left is enough).
+- If you listened both on the iPod and elsewhere since the last sync, the most recent listening wins. For this the iPod's clock and time zone have to be right: set the time zone to the computer's, and mind the iPod's daylight saving setting. If the iPod's time cannot be believed, the position that is further wins.
+- Finished on the server stays finished. Restarting an episode from the very beginning is not carried over, in either direction.
+
+wheelsync keeps notes in `iPod_Control/wheelsync/podcasts.json` on the iPod, so any computer can sync it. It only touches the episodes it added itself; podcasts from other programs are left alone, and the music commands (including `sync --delete` and `--fresh`) never touch podcasts.
+
+## Passwords
+
+- The config file never contains passwords.
+- You are asked each time, unless you choose to store them in the system keyring (`--remember`, or the checkbox in the interface). This includes the Audiobookshelf password or API key. `wheelsync forget-passwords` deletes them.
+- An SSH key is safer than a stored SSH password. On the command line, without `--remember`, `ssh` asks for its password itself and wheelsync never sees it.
+- A direct connection with `https = false` is not encrypted. Use the SSH tunnel or HTTPS if you do not trust the network.
+
+## License
+
+MIT. It links to [libgpod](https://sourceforge.net/projects/gtkpod/), which is LGPL.
