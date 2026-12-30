@@ -1,8 +1,14 @@
 # wheelsync
 
+[![CI](https://github.com/allesgeklaut/wheelsync/actions/workflows/ci.yml/badge.svg)](https://github.com/allesgeklaut/wheelsync/actions/workflows/ci.yml)
+
 Copies a [Navidrome](https://www.navidrome.org) library to a click-wheel iPod over your local network, on Linux. It can reach the server directly or through an SSH tunnel.
 
 It also syncs podcasts and listening positions with [Audiobookshelf](https://www.audiobookshelf.org).
+
+![The first screen of wheelsync, with a drawing of a click-wheel player, what is ready to copy and the new songs by album](docs/screenshot.png)
+
+*Demo data: `cargo run --example tui_demo`*
 
 ## Before you use it
 
@@ -13,7 +19,19 @@ It also syncs podcasts and listening positions with [Audiobookshelf](https://www
 
 ## Install
 
-You need Rust, `ffmpeg`, `ssh` and `udisksctl`, plus libgpod. On Debian, Ubuntu and Pop!_OS:
+**Ready-made**, for 64-bit PCs with Ubuntu 24.04, Pop!_OS 24.04 or similar. You also need `ssh` and `udisksctl`, which are usually there.
+
+```bash
+sudo apt install libgpod4t64 ffmpeg
+```
+
+Then download the `.tar.gz` from [Releases](https://github.com/allesgeklaut/wheelsync/releases), unpack it and put `wheelsync` somewhere in your `PATH`, such as `~/.local/bin`. The file is built by GitHub from this source, and you can check that with the GitHub CLI:
+
+```bash
+gh attestation verify wheelsync-*.tar.gz --repo allesgeklaut/wheelsync
+```
+
+**From source**, on Debian, Ubuntu and Pop!_OS:
 
 ```bash
 sudo apt install rustup libgpod-dev ffmpeg
