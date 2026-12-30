@@ -334,7 +334,8 @@ impl Worker {
         }
         self.accepted(&Login::Navidrome);
         self.status("Reading the server's library");
-        let tracks = client.all_tracks()?;
+        // If the connection broke, trying again must not use the same tunnel.
+        let tracks = client.all_tracks().inspect_err(|_| self.reconnect = true)?;
         self.send(Event::Connected { server_tracks: tracks.len() });
         self.server = Some(tracks);
         self.client = Some(client);
@@ -382,9 +383,13 @@ impl Worker {
         };
         self.status("Reading the podcasts");
         let options = podcast_sync::Options::new(abs, self.config.sync.artwork);
-        match podcast_sync::check(client, ipod, &options) {
-            Ok(prepared) => self.send(Event::Podcasts(Some(prepared.preview))),
-            Err(error) => self.send(Event::PodcastsFailed(format!("{error:#}"))),
+        let result = podcast_sync::check(client, ipod, &options).map(|prepared| prepared.preview);
+        match result {
+            Ok(preview) => self.send(Event::Podcasts(Some(preview))),
+            Err(error) => {
+                self.reconnect = true;
+                self.send(Event::PodcastsFailed(format!("{error:#}")));
+            }
         }
     }
 
@@ -502,7 +507,10 @@ impl Worker {
         }
         if music && usable && !self.cancelled() {
             match self.sync_music() {
-                Ok(report) => outcome.music = Some(Ok(report)),
+                Ok(report) => {
+                    self.reconnect |= report.failed.iter().any(|(_, why)| why.starts_with("download: "));
+                    outcome.music = Some(Ok(report));
+                }
                 Err(error) => {
                     self.reopen_ipod();
                     if !podcasts {
