@@ -1,6 +1,7 @@
 //! wheelsync: sync a Subsonic-compatible library to a click-wheel iPod.
 pub mod app;
 pub mod audiobookshelf;
+pub mod storyteller;
 pub mod config;
 pub mod device;
 pub mod ipod;

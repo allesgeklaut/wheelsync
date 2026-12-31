@@ -301,13 +301,13 @@ ws_track *ws_tracks(const ws_ipod *h, int32_t check_files, size_t *count) {
 
 void ws_tracks_free(ws_track *tracks) { g_free(tracks); }
 
-ws_episode *ws_episodes(const ws_ipod *h, int32_t check_files, size_t *count) {
+ws_episode *ws_episodes(const ws_ipod *h, int32_t check_files, int32_t books, size_t *count) {
     *count = 0;
     ws_episode *out = g_new0(ws_episode, g_list_length(h->itdb->tracks) + 1);
     GHashTable *members = podcast_members(h);
     for (GList *l = h->itdb->tracks; l; l = l->next) {
         Itdb_Track *t = l->data;
-        if (!is_episode(t, members)) {
+        if (books ? t->mediatype != ITDB_MEDIATYPE_AUDIOBOOK : !is_episode(t, members)) {
             continue;
         }
         ws_episode *o = &out[(*count)++];
@@ -315,8 +315,10 @@ ws_episode *ws_episodes(const ws_ipod *h, int32_t check_files, size_t *count) {
         o->size = t->size;
         o->title = t->title ? t->title : "";
         o->podcast = t->album ? t->album : "";
-        o->marker_url = t->podcasturl ? t->podcasturl : "";
-        o->marker_rss = t->podcastrss ? t->podcastrss : "";
+        const char *identity = books ? t->comment : t->podcasturl;
+        const char *baseline = books ? t->grouping : t->podcastrss;
+        o->marker_url = identity ? identity : "";
+        o->marker_rss = baseline ? baseline : "";
         o->play_count = t->playcount;
         o->bookmark_ms = t->bookmark_time;
         o->played_at = (int64_t)t->time_played;
@@ -461,7 +463,7 @@ int32_t ws_add(ws_ipod *h, const ws_new_track *n, const char *source, const char
     return insert_track(h, t, mpl, NULL, source, suffix_name, artwork, dbid, dest, err);
 }
 
-int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, const char *source,
+int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, int32_t book, const char *source,
                        const char *suffix_name, const char *artwork, uint64_t *dbid, char **dest,
                        char **err) {
     *dest = NULL;
@@ -470,8 +472,8 @@ int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, const char *source,
     if (!mpl) {
         return 0;
     }
-    Itdb_Playlist *podcasts = itdb_playlist_podcasts(h->itdb);
-    if (!podcasts) {
+    Itdb_Playlist *podcasts = book ? NULL : itdb_playlist_podcasts(h->itdb);
+    if (!book && !podcasts) {
         podcasts = itdb_playlist_new("Podcasts", FALSE);
         itdb_playlist_set_podcasts(podcasts);
         itdb_playlist_add(h->itdb, podcasts, -1);
@@ -483,10 +485,16 @@ int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, const char *source,
     t->title = g_strdup(e->title);
     t->artist = g_strdup(e->artist);
     t->album = g_strdup(e->podcast);
-    t->genre = g_strdup("Podcast");
+    t->genre = g_strdup(book ? "Audiobook" : "Podcast");
     t->description = g_strdup(e->description);
-    t->podcasturl = g_strdup(e->marker_url);
-    t->podcastrss = g_strdup(e->marker_rss);
+    if (book) {
+        /* Podcast fields would make the firmware and wheelsync treat it as an episode. */
+        t->comment = g_strdup(e->marker_url);
+        t->grouping = g_strdup(e->marker_rss);
+    } else {
+        t->podcasturl = g_strdup(e->marker_url);
+        t->podcastrss = g_strdup(e->marker_rss);
+    }
     t->filetype = g_strdup(e->filetype);
     t->tracklen = e->duration_ms;
     t->bitrate = e->bitrate_kbps;
@@ -494,13 +502,13 @@ int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, const char *source,
     t->type2 = e->is_mp3 ? 1 : 0;
     t->time_released = (time_t)e->released;
     t->bookmark_time = e->bookmark_ms;
-    t->mediatype = ITDB_MEDIATYPE_PODCAST;
+    t->mediatype = book ? ITDB_MEDIATYPE_AUDIOBOOK : ITDB_MEDIATYPE_PODCAST;
     /* As gtkpod, Banshee and Rhythmbox set up podcasts: resume where left off, not
      * in song shuffle, "Now Playing" shows title and podcast, and a bullet until it
      * has been played. */
     t->remember_playback_position = 1;
     t->skip_when_shuffling = 1;
-    t->flag4 = 1;
+    t->flag4 = book ? 0 : 1;
     t->mark_unplayed = 2;
     return insert_track(h, t, mpl, podcasts, source, suffix_name, artwork, dbid, dest, err);
 }
@@ -513,8 +521,9 @@ int32_t ws_set_bookmark(ws_ipod *h, uint64_t dbid, uint32_t bookmark_ms, const c
         return 0;
     }
     t->bookmark_time = bookmark_ms;
-    g_free(t->podcastrss);
-    t->podcastrss = g_strdup(marker_rss);
+    gchar **baseline = t->mediatype == ITDB_MEDIATYPE_AUDIOBOOK ? &t->grouping : &t->podcastrss;
+    g_free(*baseline);
+    *baseline = g_strdup(marker_rss);
     return 1;
 }
 

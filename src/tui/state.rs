@@ -72,6 +72,7 @@ pub struct Row {
     pub duration_ms: u32,
     pub damaged: bool,
     pub no_cover: bool,
+    pub book_size: Option<u64>,
     search: String,
 }
 
@@ -158,6 +159,7 @@ pub enum Stop {
 /// How a sync went, put together for the screen.
 #[derive(Default)]
 pub struct Summary {
+    pub books_synced: usize,
     pub music: Report,
     pub podcasts: podcast_sync::Report,
     /// Which parts were run.
@@ -181,6 +183,7 @@ pub struct Failure {
 /// Names for a whole part that could not be run.
 pub const PODCASTS_PART: &str = "Podcasts";
 pub const MUSIC_PART: &str = "Music";
+pub const BOOKS_PART: &str = "Audiobooks";
 
 impl Summary {
     fn new(outcome: Outcome, music_planned: bool) -> Self {
@@ -192,6 +195,10 @@ impl Summary {
                 podcast,
             });
         };
+        s.books_synced = outcome.books.synced;
+        if let Some(error) = &outcome.books.error {
+            add(BOOKS_PART, error, false);
+        }
         match &outcome.podcasts {
             Some(Ok(report)) => report
                 .failed
@@ -252,7 +259,7 @@ impl Summary {
                 .iter()
                 .any(|p| f.why.starts_with(p));
             if f.name == STOPPED_EARLY {
-            } else if f.name == PODCASTS_PART || f.name == MUSIC_PART {
+            } else if matches!(f.name.as_str(), PODCASTS_PART | MUSIC_PART | BOOKS_PART) {
                 other = true;
             } else if !f.podcast {
                 songs += 1;
@@ -393,6 +400,8 @@ pub struct State {
     pub sync_problem: Option<String>,
 
     pub rows: Vec<Row>,
+    pub showing_books: bool,
+    pub other_rows: Vec<Row>,
     /// Indices into `rows` that match the filter.
     pub filtered: Vec<usize>,
     pub filter: String,
@@ -426,6 +435,8 @@ pub struct State {
 
     /// `None` without an `[audiobookshelf]` section.
     pub pod: Option<Pod>,
+    pub checking_books: bool,
+    pub books: Option<crate::app::BookPreview>,
     /// What the running sync was asked for.
     pub scope: Scope,
     /// The podcast step under way; `None` once the music has its turn.
@@ -502,6 +513,8 @@ impl State {
             server_problem: None,
             sync_problem: None,
             rows: Vec::new(),
+            showing_books: false,
+            other_rows: Vec::new(),
             filtered: Vec::new(),
             filter: String::new(),
             editing_filter: false,
@@ -523,6 +536,8 @@ impl State {
             prompt: None,
             waiting: VecDeque::new(),
             pod: None,
+            checking_books: false,
+            books: None,
             scope: Scope::Everything,
             pod_progress: None,
             pods_done: false,
@@ -630,8 +645,17 @@ impl State {
             .filter(|p| scope != Scope::Music && p.has_work())
     }
 
+    pub fn book_changes(&self, scope: Scope) -> usize {
+        if scope == Scope::Everything {
+            self.books.as_ref().map_or(0, |b| b.changes.len())
+        } else {
+            0
+        }
+    }
+
     pub fn has_work(&self, scope: Scope) -> bool {
-        self.ipod.is_some() && (self.songs_for(scope).is_some() || self.pods_for(scope).is_some())
+        self.ipod.is_some() && (self.songs_for(scope).is_some() || self.pods_for(scope).is_some()
+            || self.book_changes(scope) > 0)
     }
 
     /// Roughly what a sync of this scope puts on the iPod.
@@ -803,6 +827,7 @@ impl State {
                 model,
                 space,
                 tracks,
+                books,
             } => {
                 self.ipod = Some(IpodInfo {
                     name: clean(&name),
@@ -811,7 +836,7 @@ impl State {
                 });
                 self.ipod_problem = None;
                 self.ejected = false;
-                self.set_tracks(tracks);
+                self.set_tracks(tracks, books);
                 self.finish(Op::OpenIpod);
             }
             Event::Plan {
@@ -821,6 +846,19 @@ impl State {
                 missing_covers,
                 only_on_ipod,
             } => self.set_plan(to_add, damaged, matched, missing_covers, only_on_ipod),
+            Event::BooksChecking => self.checking_books = true,
+            Event::Books(mut preview) => {
+                self.checking_books = false;
+                for change in &mut preview.changes {
+                    *change = clean(change);
+                    self.push_log(false, format!("Audiobooks: {change}"), now);
+                }
+                for problem in &mut preview.problems {
+                    *problem = clean(problem);
+                    self.push_log(true, format!("Audiobooks: {problem}"), now);
+                }
+                self.books = Some(preview);
+            }
             Event::PodcastsConfigured => {
                 self.pod.get_or_insert_with(Pod::default);
                 if self.running(Op::Connect) && !self.running(Op::Podcasts) {
@@ -879,6 +917,9 @@ impl State {
                     self.push_log(true, format!("Failed: {}: {}", f.name, f.why), now);
                 }
                 self.message = None;
+                if summary.books_synced > 0 {
+                    self.push_log(false, format!("Audiobooks: {} synced.", summary.books_synced), now);
+                }
                 if summary.had_podcasts {
                     let p = &summary.podcasts;
                     self.push_log(
@@ -1029,15 +1070,17 @@ impl State {
     }
 
     fn forget_ipod(&mut self) {
+        self.books = None;
         self.ipod = None;
         self.plan = None;
         if let Some(pod) = &mut self.pod {
             pod.plan = None;
         }
-        self.set_tracks(Vec::new());
+        self.showing_books = false;
+        self.set_tracks(Vec::new(), Vec::new());
     }
 
-    fn set_tracks(&mut self, tracks: Vec<IpodTrack>) {
+    fn set_tracks(&mut self, tracks: Vec<IpodTrack>, books: Vec<crate::ipod::EpisodeTrack>) {
         let mut keyed: Vec<_> = tracks
             .into_iter()
             .map(|t| {
@@ -1061,13 +1104,31 @@ impl State {
                         duration_ms: t.duration_ms,
                         damaged: t.damaged,
                         no_cover: !t.has_cover,
+                        book_size: None,
                         search,
                     },
                 )
             })
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        let rows: Vec<Row> = keyed.into_iter().map(|k| k.1).collect();
+        let songs: Vec<Row> = keyed.into_iter().map(|k| k.1).collect();
+        let mut books: Vec<Row> = books.into_iter().map(|book| {
+            let title = clean(&book.title);
+            Row {
+                dbid: book.dbid,
+                search: title.to_lowercase(),
+                title,
+                artist: String::new(),
+                album: String::new(),
+                duration_ms: book.bookmark_ms as u32,
+                book_size: Some(book.size_bytes),
+                damaged: book.damaged,
+                no_cover: false,
+            }
+        }).collect();
+        books.sort_by(|a, b| a.search.cmp(&b.search));
+        let (rows, other) = if self.showing_books { (books, songs) } else { (songs, books) };
+        self.other_rows = other;
         let changed = !rows
             .iter()
             .map(|r| r.dbid)
@@ -1090,7 +1151,7 @@ impl State {
     }
 
     fn find_notes(&mut self) {
-        self.any_note = self.plan.as_ref().is_some_and(|p| !p.only.is_empty())
+        self.any_note = (!self.showing_books && self.plan.as_ref().is_some_and(|p| !p.only.is_empty()))
             || self.rows.iter().any(|r| r.damaged || r.no_cover);
     }
 
@@ -1213,6 +1274,7 @@ impl State {
     }
 
     fn refresh(&mut self) -> Vec<Command> {
+        self.checking_books |= self.books.take().is_some();
         self.server = Server::Connecting;
         self.ejected = false;
         self.list_focus = false;
@@ -1647,6 +1709,7 @@ impl State {
     /// so it starts at once unless something needs a decision.
     fn request_sync(&mut self, scope: Scope) -> Vec<Command> {
         let compared = (scope != Scope::Podcasts && self.music_plan().is_some())
+            || self.book_changes(scope) > 0
             || (scope != Scope::Music && self.pod_plan().is_some());
         if !self.idle() {
         } else if self.ipod.is_none() {
@@ -1708,6 +1771,15 @@ impl State {
             return;
         }
         match code {
+            KeyCode::Char('b') if self.ipod.is_some() && (self.showing_books || !self.other_rows.is_empty()) => {
+                self.showing_books = !self.showing_books;
+                std::mem::swap(&mut self.rows, &mut self.other_rows);
+                self.marks.clear();
+                self.filter.clear();
+                self.ipod_scroll = Scroll::default();
+                self.apply_filter();
+                self.find_notes();
+            }
             KeyCode::Char('/') => self.editing_filter = true,
             KeyCode::Esc => {
                 self.filter.clear();
@@ -1720,7 +1792,7 @@ impl State {
             KeyCode::Char('a') => self
                 .marks
                 .extend(self.filtered.iter().map(|&i| self.rows[i].dbid)),
-            KeyCode::Char('o') => self.mark_only_here(),
+            KeyCode::Char('o') if !self.showing_books => self.mark_only_here(),
             KeyCode::Char('u') => self.marks.clear(),
             KeyCode::Char('d') | KeyCode::Delete => {
                 if !self.idle() {

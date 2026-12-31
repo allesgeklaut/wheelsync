@@ -484,12 +484,19 @@ fn example_config_loads_and_is_never_overwritten() {
     let path = dir.path().join("a/b/config.toml");
     config::write_example(&path).unwrap();
     assert!(config::load(&path).unwrap().audiobookshelf.is_none());
-    // The commented section works once uncommented.
+    // Both optional sections work once uncommented.
     let text = std::fs::read_to_string(&path).unwrap();
     let (before, section) = text.split_once("# [audiobookshelf]").unwrap();
-    let section: String = section.lines().map(|l| l.trim_start_matches("# ").to_string() + "\n").collect();
+    let section: String = section.lines().map(|l| {
+        let line = l.strip_prefix("# ").unwrap_or(l);
+        let setting = line.starts_with('[') || line.contains(" = ");
+        (if setting { line } else { l }).to_string() + "\n"
+    }).collect();
     std::fs::write(&path, format!("{before}[audiobookshelf]{section}")).unwrap();
-    let abs = config::load(&path).unwrap().audiobookshelf.unwrap();
+    let config = config::load(&path).unwrap();
+    let st = config.storyteller.unwrap();
+    assert_eq!((st.port, st.username.as_str()), (8001, "alice"));
+    let abs = config.audiobookshelf.unwrap();
     assert_eq!((abs.port, abs.episodes, abs.podcasts.as_slice()), (13378, 5, &["Title".to_string()][..]));
     std::fs::write(&path, "mine").unwrap();
     assert!(config::write_example(&path).is_err());

@@ -303,6 +303,7 @@ impl Fake {
                 free: self.free,
             },
             tracks: self.ipod.clone(),
+            books: Vec::new(),
         });
         if self.connected {
             let (to_add, damaged, covers) = self.compare();

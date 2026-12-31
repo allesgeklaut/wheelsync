@@ -105,6 +105,7 @@ fn report() -> podcast_sync::Report {
 
 fn finished(podcasts: podcast_sync::Report, music: Option<Report>) -> Event {
     Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: Some(Ok(podcasts)),
         music: music.map(Ok),
     })
@@ -619,6 +620,7 @@ fn the_done_screen_tells_both_stories() {
     let (mut s, _) = ready(5, preview());
     press(&mut s, KeyCode::Enter);
     s.handle_event(Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: Some(Err("Audiobookshelf rejected the user name or password".into())),
         music: Some(Ok(Report {
             added: 5,
@@ -629,6 +631,7 @@ fn the_done_screen_tells_both_stories() {
     let (mut s, _) = ready(5, preview());
     press(&mut s, KeyCode::Enter);
     s.handle_event(Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: Some(Ok(report())),
         music: Some(Err("saving the iPod database failed".into())),
     }));

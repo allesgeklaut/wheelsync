@@ -15,6 +15,21 @@ pub struct Config {
     pub sync: SyncOptions,
     /// Podcasts; `None` without an `[audiobookshelf]` section.
     pub audiobookshelf: Option<Audiobookshelf>,
+    pub storyteller: Option<Storyteller>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Storyteller {
+    pub host: Option<String>,
+    pub port: u16,
+    pub username: String,
+}
+
+impl Storyteller {
+    pub fn target(&self, server: &Server) -> (String, u16) {
+        (self.host.as_ref().unwrap_or(&server.host).clone(), self.port)
+    }
 }
 
 /// Where the podcasts are and which of them go to the iPod. Reached the same way as
@@ -224,6 +239,14 @@ fn validate(config: &Config) -> Result<()> {
             bail!("setting ipod.model must be \"video-5g\" or \"video-5.5g\"");
         }
     }
+    if let Some(st) = &config.storyteller {
+        if st.port == 0 || st.username.trim().is_empty() {
+            bail!("storyteller requires a nonzero port and a nonempty username");
+        }
+        if let Some(host) = &st.host {
+            check_host("storyteller.host", "storyteller.port", host)?;
+        }
+    }
     if let Some(abs) = &config.audiobookshelf {
         if abs.port == 0 {
             bail!("setting audiobookshelf.port must not be 0");
@@ -300,6 +323,11 @@ artwork = true
 # username = "alice"    # without it wheelsync asks for an API key instead of a password
 # episodes = 5          # newest unfinished episodes per podcast
 # podcasts = ["Title"]  # default: all
+
+# Storyteller login, reached the same way as the music server.
+# [storyteller]
+# port = 8001
+# username = "alice"
 "#;
 
 /// Write a commented example config. Refuses to overwrite an existing file.

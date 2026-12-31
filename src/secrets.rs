@@ -1,5 +1,5 @@
 //! Opt-in password storage in the system keyring (Secret Service).
-use crate::config::{Audiobookshelf, Server};
+use crate::config::{Audiobookshelf, Server, Storyteller};
 use anyhow::{anyhow, Result};
 use keyring::{Entry, Error};
 
@@ -41,6 +41,28 @@ fn audiobookshelf_account(server: &Server, abs: &Audiobookshelf) -> String {
         Some(via) => format!("{base} via {via}:{}", server.ssh_port.unwrap_or(22)),
         None => base,
     }
+}
+
+fn storyteller_account(server: &Server, st: &Storyteller) -> String {
+    let (host, port) = st.target(server);
+    let scheme = if server.https { "https" } else { "http" };
+    let base = format!("storyteller:{}@{scheme}://{host}:{port}", st.username);
+    match &server.ssh_host {
+        Some(via) => format!("{base} via {via}:{}", server.ssh_port.unwrap_or(22)),
+        None => base,
+    }
+}
+
+pub fn load_storyteller(server: &Server, st: &Storyteller) -> Result<Option<String>> {
+    read(&storyteller_account(server, st))
+}
+
+pub fn store_storyteller(server: &Server, st: &Storyteller, password: &str) -> Result<()> {
+    write(&storyteller_account(server, st), password)
+}
+
+pub fn forget_storyteller(server: &Server, st: &Storyteller) -> Result<()> {
+    delete(&storyteller_account(server, st))
 }
 
 /// Only the `Display` text is kept: some keyring errors carry secret bytes in `Debug`.
