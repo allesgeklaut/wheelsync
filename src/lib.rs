@@ -10,6 +10,7 @@ pub mod plan;
 pub mod podcast_sync;
 pub mod podcasts;
 pub mod secrets;
+pub mod selection;
 pub mod subsonic;
 pub mod sync;
 pub mod transcode;

@@ -161,6 +161,7 @@ impl Preview {
 /// What `check` found out; `run` carries it out.
 #[derive(Debug, Clone)]
 pub struct Prepared {
+    pub choices: Vec<crate::selection::Choice>,
     options: Options,
     podcasts: Vec<Podcast>,
     listings: Vec<Listing>,
@@ -434,6 +435,11 @@ fn queue(
 }
 
 fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms: u64) -> Result<Prepared> {
+    let selected = crate::selection::Selection::load(&ipod.state_path()?)?.podcasts;
+    let mut options = options.clone();
+    if selected.is_some() {
+        options.only.clear();
+    }
     let state = State::load(&ipod.state_path()?)?;
     let tracks = ipod.episodes();
     let records = records(&state, &tracks);
@@ -441,10 +447,25 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
     let all = server.podcasts()?;
     let key = |title: &str| title.trim().to_lowercase();
     let only: HashSet<String> = options.only.iter().map(|t| key(t)).collect();
+    let mut choices: Vec<_> = all.iter().map(|p| crate::selection::Choice {
+        id: p.id.clone(),
+        title: p.title.clone(),
+        selected: selected.as_ref().map_or_else(
+            || only.is_empty() || only.contains(&key(&p.title)),
+            |ids| ids.contains(&p.id),
+        ),
+        detail: String::new(),
+    }).collect();
+    choices.sort_by_cached_key(|c| key(&c.title));
     // Also those with episodes on the iPod, or nothing could be said about them.
     let podcasts: Vec<Podcast> = all
         .into_iter()
         .filter(|p| {
+            // A missing listing is Unknown to reconcile: paused shows keep both
+            // their files and their last sync baselines, including unplayed episodes.
+            if let Some(ids) = &selected {
+                return ids.contains(&p.id);
+            }
             only.is_empty() || only.contains(&key(&p.title)) || records.iter().any(|r| r.item_id == p.id)
         })
         .collect();
@@ -500,7 +521,7 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
         run.confirm(change.dbid);
     }
 
-    let (queue, to_remove) = queue(&run, &listings, &tracks, options);
+    let (queue, to_remove) = queue(&run, &listings, &tracks, &options);
     for (episode, replaces) in queue {
         match replaces {
             Some(_) => preview.to_replace.push(episode),
@@ -529,7 +550,8 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
     }
     preview.bookkeeping = differs(&state, &after);
     Ok(Prepared {
-        options: options.clone(),
+        choices,
+        options,
         podcasts,
         listings,
         preview,
@@ -1304,6 +1326,37 @@ mod tests {
 
     fn sync(server: &FakeServer, ipod: &mut FakeIpod, now: u64) -> Result<Report> {
         sync_until(server, ipod, &options(), now, &|_| false)
+    }
+
+    #[test]
+    fn picker_pauses_a_show_without_removing_or_updating_its_episodes() {
+        let server = FakeServer::new(2, &["a", "b"]);
+        let mut ipod = FakeIpod::new();
+        sync(&server, &mut ipod, NOW).unwrap();
+        let path = ipod.state_path().unwrap();
+        let mut saved = crate::selection::Selection {
+            podcasts: Some(["a".to_string()].into()),
+            ..Default::default()
+        };
+        saved.save(&path).unwrap();
+        server.hear("a1", MIN, false, NOW + MIN);
+        server.hear("b1", DURATION, true, NOW + MIN);
+        ipod.on("b0").bookmark_ms = 2 * MIN;
+        let plan = check_with(&server, &ipod, &options(), NOW + 2 * MIN).unwrap();
+        assert_eq!(plan.choices.len(), 2);
+        assert!(plan.choices[0].selected && !plan.choices[1].selected);
+        assert!(plan.preview.to_remove.is_empty() && plan.preview.to_server.is_empty());
+        sync(&server, &mut ipod, NOW + 2 * MIN).unwrap();
+        assert_eq!(ipod.on("a1").bookmark_ms, MIN);
+        assert_eq!(ipod.on("b0").bookmark_ms, 2 * MIN);
+        assert_eq!(ipod.tracks.len(), 4);
+        assert!(server.sent.borrow().is_empty());
+        saved.podcasts = Some(Default::default());
+        saved.save(&path).unwrap();
+        server.hear("a1", DURATION, true, NOW + 3 * MIN);
+        let paused = check_with(&server, &ipod, &options(), NOW + 4 * MIN).unwrap();
+        assert!(paused.preview.is_empty());
+        assert!(paused.choices.iter().all(|c| !c.selected));
     }
 
     #[test]

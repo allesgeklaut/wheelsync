@@ -169,6 +169,9 @@ enum Action {
 }
 
 impl Plan {
+    pub(crate) fn download_bytes(&self, book: &Book) -> Option<u64> {
+        matches!(self.action, Action::Add(_)).then_some(book.audiobook.file_size)
+    }
     pub fn changed(&self) -> bool {
         !matches!(self.action, Action::Same)
     }
@@ -361,22 +364,25 @@ impl Client {
         format!("storyteller:{}:{}", self.account, book.uuid)
     }
 
-    /// Only follow books deliberately copied through wheelsync. Never add a
-    /// library title (or restore a manually removed copy) during a TUI sync.
-    pub(crate) fn managed(&self, ipod: &Ipod) -> Result<Vec<Book>> {
+    pub(crate) fn catalog(&self, ipod: &Ipod) -> Result<Vec<(Book, crate::selection::Choice)>> {
+        let saved = crate::selection::Selection::load(&ipod.podcast_state_path()?)?;
         let tracks = ipod.books();
-        let prefix = format!("storyteller:{}:", self.account);
-        let ids: std::collections::HashSet<_> = tracks.iter()
-            .filter_map(|track| track.marker.as_ref())
-            .filter_map(|marker| marker.item_id.strip_prefix(&prefix))
-            .collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let books: Vec<_> = self.books()?.into_iter()
-            .filter(|book| ids.contains(book.uuid.as_str())).collect();
-        ensure!(books.len() == ids.len(), "a linked audiobook is missing from Storyteller");
-        Ok(books)
+        let mut books = self.books()?;
+        books.sort_by_cached_key(|book| book.title.to_lowercase());
+        Ok(books.into_iter().map(|book| {
+            let id = self.identity(&book);
+            let linked = tracks.iter().any(|t| t.marker.as_ref().is_some_and(|m| m.item_id == id));
+            let selected = saved.books.get(&id).copied().unwrap_or(linked);
+            let detail = if linked {
+                "On iPod".into()
+            } else if check_new_title(&tracks, &book.title).is_err() {
+                "Unlinked copy on iPod".into()
+            } else {
+                format!("{} MB", book.audiobook.file_size.div_ceil(1_000_000))
+            };
+            let choice = crate::selection::Choice { id, title: book.title.clone(), selected, detail };
+            (book, choice)
+        }).collect())
     }
 
     pub fn plan(&self, book: &Book, ipod: &Ipod) -> Result<Plan> {
@@ -676,9 +682,6 @@ mod tests {
         );
         let book: Book = serde_json::from_value(json!({"title":"Test","uuid":"abc","audiobook":{
             "uuid":"audio","duration":120.0,"fileSize":4096}}))?;
-        // An unrelated account must not try to sync this copy or request its library.
-        let unrelated = Client::new("http://127.0.0.1:0", "test".into(), "other");
-        assert!(unrelated.managed(&ipod)?.is_empty());
         let server = std::thread::spawn(move || {
             let mut position = json!({"timestamp":123,"locator":{"href":"chapter.xhtml","type":"application/xhtml+xml","locations":{"fragments":["old"]}}});
             for _ in 0..12 {
@@ -737,9 +740,10 @@ mod tests {
                 }
             }
         });
-        let linked = client.managed(&ipod)?;
-        assert_eq!(linked.len(), 1);
-        assert_eq!(linked[0].uuid, book.uuid);
+        let catalog = client.catalog(&ipod)?;
+        assert_eq!(catalog.len(), 2);
+        assert!(catalog[0].1.selected);
+        assert!(!catalog[1].1.selected);
         let plan = client.plan(&book, &ipod)?;
         assert!(matches!(plan.action, Action::Push { .. }));
         client.apply(&book, &mut ipod, plan, false)?;
@@ -757,7 +761,6 @@ mod tests {
         drop(ipod);
         let empty = Ipod::open(dir.path(), None)?;
         assert!(empty.books().is_empty());
-        assert!(client.managed(&empty)?.is_empty());
         Ok(())
     }
 

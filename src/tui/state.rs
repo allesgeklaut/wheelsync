@@ -5,6 +5,7 @@ use crate::app::{Command, Event, Login, Outcome, Scope};
 use crate::device::Space;
 use crate::model::{IpodTrack, ServerTrack};
 use crate::podcast_sync;
+use crate::selection::Choice;
 use crate::sync::{Progress, Report, Stage};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -34,6 +35,7 @@ pub enum View {
     Sync,
     /// Only if podcasts are configured.
     Podcasts,
+    Books,
     Ipod,
     Log,
 }
@@ -46,6 +48,7 @@ pub enum Op {
     Podcasts,
     Sync,
     Remove,
+    Select,
     Eject,
 }
 
@@ -159,6 +162,7 @@ pub enum Stop {
 /// How a sync went, put together for the screen.
 #[derive(Default)]
 pub struct Summary {
+    pub books_added: usize,
     pub books_synced: usize,
     pub music: Report,
     pub podcasts: podcast_sync::Report,
@@ -196,6 +200,7 @@ impl Summary {
             });
         };
         s.books_synced = outcome.books.synced;
+        s.books_added = outcome.books.added;
         if let Some(error) = &outcome.books.error {
             add(BOOKS_PART, error, false);
         }
@@ -309,6 +314,35 @@ pub struct Scroll {
     pub selected: usize,
     pub offset: usize,
     pub height: usize,
+}
+
+#[derive(Default)]
+pub struct Picker {
+    pub rows: Vec<Choice>,
+    original: Vec<bool>,
+    pub scroll: Scroll,
+}
+
+impl Picker {
+    fn update(&mut self, mut rows: Vec<Choice>) {
+        for row in &mut rows {
+            row.title = clean(&row.title);
+            row.detail = clean(&row.detail);
+        }
+        self.original = rows.iter().map(|c| c.selected).collect();
+        self.rows = rows;
+        self.scroll.follow(self.rows.len(), self.scroll.height);
+    }
+
+    pub fn dirty(&self) -> bool {
+        !self.rows.iter().map(|c| c.selected).eq(self.original.iter().copied())
+    }
+
+    fn reset(&mut self) {
+        for (row, selected) in self.rows.iter_mut().zip(&self.original) {
+            row.selected = *selected;
+        }
+    }
 }
 
 impl Scroll {
@@ -436,6 +470,10 @@ pub struct State {
     /// `None` without an `[audiobookshelf]` section.
     pub pod: Option<Pod>,
     pub checking_books: bool,
+    pub books_configured: bool,
+    pub book_picker: Picker,
+    pub show_picker: Picker,
+    pub choosing_shows: bool,
     pub books: Option<crate::app::BookPreview>,
     /// What the running sync was asked for.
     pub scope: Scope,
@@ -537,6 +575,10 @@ impl State {
             waiting: VecDeque::new(),
             pod: None,
             checking_books: false,
+            books_configured: false,
+            book_picker: Picker::default(),
+            show_picker: Picker::default(),
+            choosing_shows: false,
             books: None,
             scope: Scope::Everything,
             pod_progress: None,
@@ -636,17 +678,17 @@ impl State {
     /// What of the music a sync of this scope would copy.
     pub fn songs_for(&self, scope: Scope) -> Option<&PlanInfo> {
         self.music_plan()
-            .filter(|p| scope != Scope::Podcasts && p.has_work())
+            .filter(|p| matches!(scope, Scope::Everything | Scope::Music) && p.has_work())
     }
 
     /// What of the podcasts a sync of this scope would do.
     pub fn pods_for(&self, scope: Scope) -> Option<&PodPlan> {
         self.pod_plan()
-            .filter(|p| scope != Scope::Music && p.has_work())
+            .filter(|p| matches!(scope, Scope::Everything | Scope::Podcasts) && p.has_work())
     }
 
     pub fn book_changes(&self, scope: Scope) -> usize {
-        if scope == Scope::Everything {
+        if matches!(scope, Scope::Everything | Scope::Books) {
             self.books.as_ref().map_or(0, |b| b.changes.len())
         } else {
             0
@@ -660,7 +702,9 @@ impl State {
 
     /// Roughly what a sync of this scope puts on the iPod.
     pub fn bytes_for(&self, scope: Scope) -> u64 {
-        self.songs_for(scope).map_or(0, |p| p.bytes) + self.pods_for(scope).map_or(0, |p| p.bytes)
+        let books = if self.book_changes(scope) > 0 { self.books.as_ref().map_or(0, |b| b.bytes) } else { 0 };
+        books.saturating_add(self.songs_for(scope).map_or(0, |p| p.bytes))
+            .saturating_add(self.pods_for(scope).map_or(0, |p| p.bytes))
     }
 
     /// A guess at how long it takes.
@@ -673,10 +717,11 @@ impl State {
     }
 
     pub fn views(&self) -> &'static [View] {
-        if self.pod.is_some() {
-            &[View::Sync, View::Podcasts, View::Ipod, View::Log]
-        } else {
-            &[View::Sync, View::Ipod, View::Log]
+        match (self.pod.is_some(), self.books_configured) {
+            (true, true) => &[View::Sync, View::Podcasts, View::Books, View::Ipod, View::Log],
+            (true, false) => &[View::Sync, View::Podcasts, View::Ipod, View::Log],
+            (false, true) => &[View::Sync, View::Books, View::Ipod, View::Log],
+            (false, false) => &[View::Sync, View::Ipod, View::Log],
         }
     }
 
@@ -704,7 +749,7 @@ impl State {
     fn writing(&self) -> bool {
         self.pending
             .iter()
-            .any(|op| matches!(op, Op::Sync | Op::Remove | Op::Eject))
+            .any(|op| matches!(op, Op::Sync | Op::Remove | Op::Eject | Op::Select))
     }
 
     fn push_log(&mut self, error: bool, text: String, now: Instant) {
@@ -846,8 +891,20 @@ impl State {
                 missing_covers,
                 only_on_ipod,
             } => self.set_plan(to_add, damaged, matched, missing_covers, only_on_ipod),
-            Event::BooksChecking => self.checking_books = true,
+            Event::BooksChecking => {
+                self.books_configured = true;
+                self.checking_books = true;
+            }
+            Event::Shows(choices) => self.show_picker.update(choices),
+            Event::SelectionSaved => {
+                self.finish(Op::Select);
+                self.choosing_shows = false;
+                self.summary = None;
+                self.note(false, "Selection saved. No media changed.");
+            }
             Event::Books(mut preview) => {
+                self.books_configured = true;
+                self.book_picker.update(std::mem::take(&mut preview.choices));
                 self.checking_books = false;
                 for change in &mut preview.changes {
                     *change = clean(change);
@@ -882,6 +939,8 @@ impl State {
                 }
             }
             Event::PodcastsFailed(why) => {
+                self.show_picker = Picker::default();
+                self.choosing_shows = false;
                 let why = clean(&why);
                 self.note(true, format!("Podcasts: {why}"));
                 self.podcasts_failed(why);
@@ -917,8 +976,8 @@ impl State {
                     self.push_log(true, format!("Failed: {}: {}", f.name, f.why), now);
                 }
                 self.message = None;
-                if summary.books_synced > 0 {
-                    self.push_log(false, format!("Audiobooks: {} synced.", summary.books_synced), now);
+                if summary.books_synced + summary.books_added > 0 {
+                    self.push_log(false, format!("Audiobooks: {} added, {} positions synced.", summary.books_added, summary.books_synced), now);
                 }
                 if summary.had_podcasts {
                     let p = &summary.podcasts;
@@ -1070,6 +1129,7 @@ impl State {
     }
 
     fn forget_ipod(&mut self) {
+        self.clear_pickers();
         self.books = None;
         self.ipod = None;
         self.plan = None;
@@ -1273,7 +1333,14 @@ impl State {
         vec![command]
     }
 
+    fn clear_pickers(&mut self) {
+        self.book_picker = Picker::default();
+        self.show_picker = Picker::default();
+        self.choosing_shows = false;
+    }
+
     fn refresh(&mut self) -> Vec<Command> {
+        self.clear_pickers();
         self.checking_books |= self.books.take().is_some();
         self.server = Server::Connecting;
         self.ejected = false;
@@ -1415,6 +1482,9 @@ impl State {
         if self.editing_filter {
             return self.filter_key(key.code);
         }
+        if self.picking() && !self.busy() && !self.dead && self.picker().dirty() {
+            return self.picker_key(key.code);
+        }
         match key.code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('q') => self.request_quit(),
@@ -1439,9 +1509,12 @@ impl State {
                     self.ask(Question::Eject);
                 }
             }
+            code if self.picking() && !self.busy() && !self.dead => return self.picker_key(code),
             code => match self.view {
                 View::Sync => return self.sync_key(code),
                 View::Podcasts => return self.podcasts_key(code),
+                View::Books if self.running(Op::Sync) && matches!(code, KeyCode::Char('c') | KeyCode::Esc) => self.cancel_sync(),
+                View::Books => {}
                 View::Ipod => self.ipod_key(code),
                 View::Log => self.log_key(code),
             },
@@ -1506,6 +1579,14 @@ impl State {
 
     /// Select a line; a second click opens an album or marks a song.
     fn click_line(&mut self, i: usize, column: u16) {
+        if self.picking() && !self.busy() {
+            let picker = self.picker_mut();
+            if let Some(row) = picker.rows.get_mut(i) {
+                picker.scroll.selected = i;
+                row.selected = !row.selected;
+            }
+            return;
+        }
         match self.view {
             View::Sync => {
                 if self.list_focus && self.new_scroll.selected == i {
@@ -1528,7 +1609,7 @@ impl State {
                     self.toggle_mark();
                 }
             }
-            View::Podcasts | View::Log => {}
+            View::Books | View::Podcasts | View::Log => {}
         }
     }
 
@@ -1540,7 +1621,13 @@ impl State {
                 at.saturating_sub(WHEEL)
             }
         };
+        if self.picking() {
+            let picker = self.picker_mut();
+            picker.scroll.selected = step(picker.scroll.selected, picker.rows.len());
+            return;
+        }
         match self.view {
+            View::Books => {}
             View::Ipod => {
                 self.ipod_scroll.selected = step(self.ipod_scroll.selected, self.filtered.len());
             }
@@ -1634,6 +1721,49 @@ impl State {
         Vec::new()
     }
 
+    pub fn picking(&self) -> bool {
+        self.view == View::Books || (self.view == View::Podcasts && self.choosing_shows)
+    }
+
+    pub fn picker(&self) -> &Picker {
+        if self.view == View::Books { &self.book_picker } else { &self.show_picker }
+    }
+
+    pub fn picker_mut(&mut self) -> &mut Picker {
+        if self.view == View::Books { &mut self.book_picker } else { &mut self.show_picker }
+    }
+
+    fn picker_key(&mut self, code: KeyCode) -> Vec<Command> {
+        let books = self.view == View::Books;
+        let scope = if books { Scope::Books } else { Scope::Podcasts };
+        let picker = self.picker_mut();
+        if picker.scroll.step(code, picker.rows.len()) { return Vec::new(); }
+        match code {
+            KeyCode::Char(' ') => {
+                if let Some(row) = picker.rows.get_mut(picker.scroll.selected) {
+                    row.selected = !row.selected;
+                }
+            }
+            KeyCode::Char('a' | 'u') => {
+                for row in &mut picker.rows { row.selected = code == KeyCode::Char('a'); }
+            }
+            KeyCode::Esc => {
+                picker.reset();
+                self.choosing_shows = false;
+                self.message = None;
+            }
+            KeyCode::Enter if picker.dirty() => {
+                let choices = picker.rows.clone();
+                return self.send(Op::Select, Command::Select { scope, choices });
+            }
+            _ if picker.dirty() => self.message = Some((false, "Enter to save your choices or Esc to discard.".into())),
+            KeyCode::Enter | KeyCode::Char('p') if !books => self.choosing_shows = false,
+            KeyCode::Enter | KeyCode::Char('s') if books && (code != KeyCode::Enter || self.fresh_enter) => return self.request_sync(scope),
+            _ => {}
+        }
+        Vec::new()
+    }
+
     fn podcasts_key(&mut self, code: KeyCode) -> Vec<Command> {
         if self.running(Op::Sync) {
             if matches!(code, KeyCode::Char('c') | KeyCode::Esc) {
@@ -1643,6 +1773,10 @@ impl State {
         }
         let link = self.pod.as_ref().map(|p| p.link);
         let commands = match code {
+            KeyCode::Char('p') if !self.busy() && !self.show_picker.rows.is_empty() => {
+                self.choosing_shows = true;
+                Vec::new()
+            }
             KeyCode::Char('s') => self.request_sync(Scope::Podcasts),
             KeyCode::Char('d') => {
                 let others = self.pod_plan().map(|p| p.others.clone()).unwrap_or_default();
@@ -1708,9 +1842,9 @@ impl State {
     /// Syncing removes only finished and outdated episodes, which the screen has said,
     /// so it starts at once unless something needs a decision.
     fn request_sync(&mut self, scope: Scope) -> Vec<Command> {
-        let compared = (scope != Scope::Podcasts && self.music_plan().is_some())
-            || self.book_changes(scope) > 0
-            || (scope != Scope::Music && self.pod_plan().is_some());
+        let compared = (matches!(scope, Scope::Music | Scope::Everything) && self.music_plan().is_some())
+            || (matches!(scope, Scope::Books | Scope::Everything) && self.books.is_some())
+            || (matches!(scope, Scope::Podcasts | Scope::Everything) && self.pod_plan().is_some());
         if !self.idle() {
         } else if self.ipod.is_none() {
             self.note(true, "No iPod. Connect it and press r.");
@@ -1727,6 +1861,7 @@ impl State {
     }
 
     fn start_sync(&mut self, scope: Scope) -> Vec<Command> {
+        self.view = View::Sync;
         self.cancel.store(false, Ordering::SeqCst);
         self.end_sync();
         self.scope = scope;

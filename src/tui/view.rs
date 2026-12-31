@@ -288,6 +288,8 @@ impl State {
             ..column
         };
         match self.view {
+            View::Books | View::Podcasts if self.picking() && !self.running(Op::Sync) => self.choice_list(f, body),
+            View::Books => self.syncing(f, body, now),
             View::Sync => self.sync_view(f, body, now),
             View::Podcasts => self.podcasts_view(f, body, now),
             View::Ipod => self.ipod_view(f, body, now),
@@ -325,6 +327,7 @@ impl State {
                 let name = match view {
                     View::Sync => "Sync",
                     View::Podcasts => "Podcasts",
+                    View::Books => "Books",
                     View::Ipod => "iPod",
                     View::Log => "History",
                 };
@@ -376,7 +379,7 @@ impl State {
             width: 10,
             ..area
         };
-        if !state.is_empty() {
+        if !state.is_empty() && x <= right.x {
             f.render_widget(Line::styled(state, dim()).right_aligned(), right);
         }
     }
@@ -454,8 +457,27 @@ impl State {
         }
         let idle = !self.busy();
         let mut keys = Vec::new();
+        if self.picking() && idle {
+            let picker = self.picker();
+            if picker.rows.is_empty() {
+                keys.push(("r", "Check again", ch('r')));
+            } else {
+                keys.push(("Space", "Toggle", ch(' ')));
+                if picker.dirty() {
+                    keys.push(("Enter", "Save", enter));
+                    keys.push(("Esc", "Undo", esc));
+                } else if self.choosing_shows && self.view == View::Podcasts {
+                    keys.push(("Esc", "Back", esc));
+                } else if self.has_work(Scope::Books) {
+                    keys.push(("Enter", "Sync books", enter));
+                }
+                keys.push(("a", "All", ch('a')));
+                keys.push(("u", "None", ch('u')));
+            }
+            return (keys, !picker.dirty());
+        }
         match self.view {
-            View::Sync | View::Podcasts if self.running(Op::Sync) => {
+            View::Sync | View::Books | View::Podcasts if self.running(Op::Sync) => {
                 if !self.cancelling {
                     keys.push(("c", "Stop copying", ch('c')));
                 }
@@ -520,12 +542,16 @@ impl State {
                     }
                 }
             }
+            View::Books => {}
             View::Podcasts => {
                 let signed_in = self
                     .pod
                     .as_ref()
                     .is_some_and(|p| p.link == Link::SignedIn);
                 if idle {
+                    if !self.show_picker.rows.is_empty() {
+                        keys.push(("p", "Choose shows", ch('p')));
+                    }
                     if self.ipod.is_none() || !signed_in {
                         keys.push(("r", "Try again", ch('r')));
                     } else if self.has_work(Scope::Podcasts) {
@@ -593,6 +619,7 @@ impl State {
     /// The number key of the iPod view, for buttons.
     fn ipod_key_label(&self) -> (&'static str, char) {
         match self.number(View::Ipod) {
+            '4' => ("4", '4'),
             '3' => ("3", '3'),
             _ => ("2", '2'),
         }
@@ -831,7 +858,7 @@ impl State {
             }
         } else if books.problems.is_empty() {
             let status = if books.linked == 0 {
-                "Audiobooks: no Storyteller books on this iPod.".into()
+                "Audiobooks: choose titles on the Books tab.".into()
             } else {
                 format!("Audiobooks: {} up to date with Storyteller.", count(books.linked))
             };
@@ -1141,6 +1168,7 @@ impl State {
             .map_or((0, 0, 0), |p| (p.count, p.damaged, p.missing_covers));
         let new = to_copy.saturating_sub(damaged);
         let episodes = pods.map_or(0, |p| p.episodes);
+        let downloads = self.books.as_ref().map_or(0, |b| b.downloads);
         let bytes = self.bytes_for(Scope::Everything);
         let speed = self.last_speed.unwrap_or(GUESSED_SPEED);
         let time = text::estimate(self.time_for(Scope::Everything, speed));
@@ -1155,15 +1183,20 @@ impl State {
         if episodes > 0 {
             parts.push(plural(episodes, "episode"));
         }
+        if downloads > 0 {
+            parts.push(plural(downloads, "audiobook"));
+        }
         let (headline, screen) = if !parts.is_empty() {
-            let total = episodes + if new > 0 { to_copy } else { damaged };
-            let what = if new == 0 && episodes == 0 {
+            let total = downloads + episodes + if new > 0 { to_copy } else { damaged };
+            let what = if new == 0 && episodes == 0 && downloads == 0 {
                 "to be replaced"
             } else {
                 "to copy"
             };
             let music = if to_copy > 0 {
                 format!("♫ {}", count(to_copy))
+            } else if downloads > 0 {
+                plural(downloads, "book")
             } else {
                 format!("((o)) {}", count(episodes))
             };
@@ -1392,7 +1425,8 @@ impl State {
         } else {
             w.say("Starting…", bold());
             if self.book_changes(self.scope) > 0 {
-                w.say("Syncing audiobook positions with Storyteller.", dim());
+                w.say(self.status.as_deref().filter(|s| s.starts_with("Syncing audiobook:"))
+                    .unwrap_or("Syncing audiobooks with Storyteller."), dim());
             } else if self.pods_for(self.scope).is_some() {
                 w.say("Podcasts come first.", dim());
             }
@@ -1566,7 +1600,7 @@ impl State {
             )
         } else {
             let what = match (report.had_music, report.had_podcasts) {
-                _ if report.books_synced > 0 => "iPod",
+                _ if report.books_synced + report.books_added > 0 => "iPod",
                 (false, true) => "podcasts",
                 (true, true) if report.podcasts.added > 0 => "music and podcasts",
                 _ => "music",
@@ -1581,6 +1615,9 @@ impl State {
             screen_text("✓", "all done", "♪")
         };
         let mut counts = Vec::new();
+        if report.books_added > 0 {
+            counts.push(format!("{} added", plural(report.books_added, "audiobook")));
+        }
         if report.books_synced > 0 {
             counts.push(format!("{} synced", plural(report.books_synced, "audiobook position")));
         }
@@ -1712,6 +1749,48 @@ impl State {
         let area = self.panel(f, up_to(rest, lines.len() + 2), "What did not work");
         for (y, line) in lines.into_iter().enumerate() {
             put(f, area, y, line);
+        }
+    }
+
+    fn choice_list(&mut self, f: &mut Frame, area: Rect) {
+        let books = self.view == View::Books;
+        let heading = if books { "Books · Storyteller" } else { "Choose shows · Audiobookshelf" };
+        let area = self.panel(f, area, heading);
+        let picker = self.picker();
+        if picker.rows.is_empty() {
+            let message = if self.ipod.is_none() {
+                "Connect your iPod and press r."
+            } else if self.busy() {
+                "Reading library…"
+            } else {
+                self.books.as_ref().and_then(|b| b.problems.first()).map(String::as_str)
+                    .unwrap_or("No audiobooks found.")
+            };
+            for (i, line) in wrap(message, area.width as usize).into_iter().enumerate() {
+                put(f, area, i, line);
+            }
+            return;
+        }
+        let checked = picker.rows.iter().filter(|c| c.selected).count();
+        let status = if self.running(Op::Select) { "Saving…" }
+            else if picker.dirty() { "Enter saves · Esc discards" }
+            else { "Unchecked items stay on the iPod" };
+        put(f, area, 0, Line::styled(format!("{checked} of {} selected  ·  {status}", picker.rows.len()), bold()));
+        let list = below(area, 2);
+        let picker = self.picker_mut();
+        picker.scroll.follow(picker.rows.len(), list.height as usize);
+        let offset = picker.scroll.offset;
+        let width = list.width as usize;
+        for (y, i) in (offset..self.picker().rows.len()).take(list.height as usize).enumerate() {
+            let picker = self.picker();
+            let row = &picker.rows[i];
+            let current = picker.scroll.selected == i;
+            let detail = fit(&row.detail, width.saturating_sub(24).min(46));
+            let title = pad(&row.title, width.saturating_sub(8 + text::width(&detail)));
+            let label = format!("{} [{}] {title}  {detail}", if current { "›" } else { " " },
+                if row.selected { "x" } else { " " });
+            put(f, list, y, Line::styled(label, if current { selected() } else { Style::new() }));
+            self.hits.push((Rect { y: list.y + y as u16, height: 1, ..list }, Hit::Line(i)));
         }
     }
 
@@ -2344,10 +2423,16 @@ impl State {
             ("  c, Esc", "stop (what was copied stays)"),
             ("  ↓ ↑, Enter", "look through new songs, open an album"),
         ];
-        if self.pod.is_some() {
+        if self.books_configured {
+            if self.pod.is_some() {
+                lines.push(("  Podcasts: p", "choose shows"));
+            }
+            lines.push(("  Books", "Space selects, Enter saves or syncs"));
+            lines.push(("Tidy up the iPod", ""));
+        } else if self.pod.is_some() {
             lines.extend([
                 ("Podcasts only (screen 2)", ""),
-                ("  Enter, s", "sync just the podcasts   d  remove others"),
+                ("  Enter, s", "sync just the podcasts   p  choose shows"),
                 ("Tidy up the iPod (screen 3)", ""),
             ]);
         } else {
@@ -2361,13 +2446,13 @@ impl State {
         ]);
         if self.pod.is_some() {
             lines.extend([
-                ("  1-4, Tab", "screens        r  check again"),
+                (if self.books_configured { "  1-5, Tab" } else { "  1-4, Tab" }, "screens        r  check again"),
                 ("  e", "eject          q  quit (Ctrl+C)"),
                 ("Copying never removes songs. Finished episodes leave.", ""),
             ]);
         } else {
             lines.extend([
-                ("  1 2 3, Tab", "screens        r  check again"),
+                (if self.books_configured { "  1-4, Tab" } else { "  1 2 3, Tab" }, "screens        r  check again"),
                 ("  e", "eject          q  quit (Ctrl+C)"),
                 ("Copying never removes songs; damaged ones are renewed.", ""),
                 ("Podcasts? Add [audiobookshelf] to the config file.", ""),

@@ -54,16 +54,24 @@ Try a few songs first: `wheelsync sync --limit 5`.
 
 ## Terminal interface
 
-Run `wheelsync` with nothing after it. The first screen says what is waiting and Enter syncs it: audiobook bookmarks, podcasts, new songs, then missing covers. The key bar at the bottom shows what works right now, and `?` explains the rest.
+Run `wheelsync` with nothing after it. The first screen says what is waiting and Enter syncs it: selected audiobooks and bookmarks, podcasts, new songs, then missing covers. The key bar at the bottom shows what works right now, and `?` explains the rest.
 
 | Screen | What it is for |
 | --- | --- |
 | Sync | Copy everything that is new. ↓ looks through the new songs. |
-| Podcasts | What a podcast sync will do: listening positions, new episodes, episodes leaving and why. Enter syncs only the podcasts. |
+| Podcasts | Press `p` to choose shows. The preview lists listening positions, new episodes and episodes leaving. Enter on the preview syncs only podcasts. |
+| Books | Choose Storyteller audiobooks and preview transfers and bookmark changes. Enter after saving syncs only books. |
 | iPod | Switch between songs and audiobooks (`b`), search (`/`), mark (Space) and remove (`d`). |
 | History | What happened since the program started. |
 
-Switch screens with the number keys, Tab or the mouse. `c` stops a sync and keeps what was copied, `r` checks again, `e` ejects, `q` quits. The Podcasts screen is there only if podcasts are set up (below); without it the iPod is screen 2 and History screen 3.
+Switch screens with the number keys, Tab or the mouse. `c` stops a sync and keeps what was copied, `r` checks again, `e` ejects, `q` quits. Podcasts and Books appear when their servers are configured.
+
+**Choose what to sync.** In Books or the Podcasts show picker, use ↑/↓ and Space
+or click a row. `a` selects all, `u` selects none. Enter saves changes to
+`iPod_Control/wheelsync/selections.json` on this iPod and refreshes the preview.
+Esc discards changes. Saving the selection never starts a transfer. Unchecking
+a book or show pauses transfers and bookmark updates and leaves existing files
+on the iPod. Select it again to resume syncing.
 
 Without `[audiobookshelf]` nothing about podcasts appears. With it, a problem on one side does not hold up the other: if Audiobookshelf is down or you skip its password, the music is still copied, and the other way round.
 
@@ -92,6 +100,9 @@ username = "alice"      # leave out to use an API key instead of a password
 With a password, the Audiobookshelf user needs the "Can Download" permission (in Audiobookshelf: Settings, Users, the user).
 
 Episodes that other programs put on the iPod are left alone. The Podcasts screen lists them, and `d` there removes them after asking.
+
+The config's `podcasts` list is the default until you save a selection. The saved
+list also applies to `wheelsync podcasts`. Newly added shows then start unchecked.
 
 In the terminal interface the Podcasts screen shows what would happen, and Enter there does it. Enter on the Sync screen does it too, before the music. It does not ask about finished episodes leaving the iPod, but says how many beforehand. On the command line:
 
@@ -139,11 +150,11 @@ wheelsync books --title "My book" --dry-run # preview changes
 wheelsync books --title "My book"           # copy or sync after confirmation
 ```
 
-The first sync copies one book to the Audiobooks menu with its current bookmark.
-After `storyteller-login --remember`, the terminal interface checks Storyteller
-when it connects. The Sync screen previews bookmark changes for books you copied
-with `wheelsync books`. Press Enter there to sync them with music and podcasts,
-or repeat the title command for just one book. Later syncs move
+The Books tab initially selects books already copied through wheelsync. Choose
+new titles there or use `wheelsync books --title` for a single book regardless
+of the selection. The first sync copies the file to the Audiobooks menu with its
+current bookmark. A matching title added by another program is left alone to
+protect its existing bookmark. Later syncs move
 the bookmark in either direction. If both sides changed, wheelsync stops and
 leaves both positions alone. It never removes finished books. A cleared iPod
 bookmark (zero) does not reset the server or mark the book finished.
@@ -152,7 +163,7 @@ Use a single audio file such as an M4B. For aligned read-aloud books, wheelsync
 uses Storyteller's chapter times and sentence alignment. Resuming in Storyteller
 can repeat the start of the sentence. A gap without aligned text can prevent
 an upload. The displayed reading percentage may differ from the audio percentage.
-The interface never downloads new books automatically. To remove books
+To remove books
 manually, open the iPod screen and press `b`. Select a book or mark several with
 Space, then press `d` and confirm. This removes the iPod copies and their local
 bookmarks only. Sync any listening progress you want to keep first. This list
