@@ -525,6 +525,10 @@ impl Reconciled {
     /// finished. It goes by the listings given to `reconcile`, so those have to cover
     /// every podcast that is wanted or has a record.
     pub fn select(&self, per_podcast: u32, only: &[String]) -> Selection {
+        self.select_excluding(per_podcast, only, &HashSet::new())
+    }
+
+    pub(crate) fn select_excluding(&self, per_podcast: u32, only: &[String], excluded: &HashSet<String>) -> Selection {
         let server = &self.server;
         let mut selection = Selection::default();
         let only: HashSet<String> = only.iter().map(|t| t.trim().to_lowercase()).collect();
@@ -541,7 +545,8 @@ impl Reconciled {
         let mut wanted: Vec<&Episode> = Vec::new();
         for listing in server {
             let Ok(episodes) = &listing.episodes else { continue };
-            if !only.is_empty() && !only.contains(&listing.title.trim().to_lowercase()) {
+            if excluded.contains(&listing.item_id)
+                || (!only.is_empty() && !only.contains(&listing.title.trim().to_lowercase())) {
                 continue;
             }
             let mut unfinished: Vec<&Episode> =
@@ -567,7 +572,8 @@ impl Reconciled {
                             || record.bookmark_ms > 0
                             || item.ipod.bookmark_ms > 0;
                         // A second copy of an episode goes too.
-                        !first
+                        excluded.contains(&record.item_id)
+                            || !first
                             || finished(episode)
                             || !(heard || wanted.iter().any(|e| same(e, record)))
                     }

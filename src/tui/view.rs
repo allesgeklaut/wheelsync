@@ -1773,6 +1773,7 @@ impl State {
         }
         let checked = picker.rows.iter().filter(|c| c.selected).count();
         let status = if self.running(Op::Select) { "Saving…" }
+            else if !books { "Unchecked shows leave on next sync" }
             else if picker.dirty() { "Enter saves · Esc discards" }
             else { "Unchecked items stay on the iPod" };
         put(f, area, 0, Line::styled(format!("{checked} of {} selected  ·  {status}", picker.rows.len()), bold()));

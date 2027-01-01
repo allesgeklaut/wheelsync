@@ -554,6 +554,7 @@ fn preview_lines(preview: &Preview) -> Vec<String> {
     }
     for r in &preview.to_remove {
         let why = match r.why {
+            Why::Deselected => "show deselected",
             Why::Finished => "finished",
             Why::Gone => "no longer on the server",
             Why::Superseded => "not begun, and there are newer ones",

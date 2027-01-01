@@ -113,6 +113,7 @@ pub struct Other {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
+    Deselected,
     Finished,
     /// The server no longer has the episode.
     Gone,
@@ -161,6 +162,7 @@ impl Preview {
 /// What `check` found out; `run` carries it out.
 #[derive(Debug, Clone)]
 pub struct Prepared {
+    excluded: HashSet<String>,
     pub choices: Vec<crate::selection::Choice>,
     options: Options,
     podcasts: Vec<Podcast>,
@@ -409,16 +411,17 @@ fn round_robin(episodes: Vec<Episode>) -> Vec<Episode> {
 /// What is to be copied: (episode, the damaged track it replaces).
 fn queue(
     run: &Reconciled,
+    excluded: &HashSet<String>,
     listings: &[Listing],
     tracks: &[EpisodeTrack],
     options: &Options,
 ) -> (Vec<(Episode, Option<u64>)>, Vec<Record>) {
-    let selection = run.select(options.per_podcast, &options.only);
+    let selection = run.select_excluding(options.per_podcast, &options.only, excluded);
     let damaged: HashSet<u64> = tracks.iter().filter(|t| t.damaged).map(|t| t.dbid).collect();
     let mut queue: Vec<(Episode, Option<u64>)> = selection
         .keep
         .iter()
-        .filter(|r| damaged.contains(&r.dbid))
+        .filter(|r| damaged.contains(&r.dbid) && !excluded.contains(&r.item_id))
         .filter_map(|r| {
             let episode = find(listings, &r.item_id, &r.episode_id)?;
             episode.file.as_ref()?;
@@ -457,14 +460,15 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
         detail: String::new(),
     }).collect();
     choices.sort_by_cached_key(|c| key(&c.title));
-    // Also those with episodes on the iPod, or nothing could be said about them.
+    // Keep listings for deselected shows until their last bookmark has synced.
+    let excluded: HashSet<_> = choices.iter()
+        .filter(|c| selected.is_some() && !c.selected)
+        .map(|c| c.id.clone()).collect();
     let podcasts: Vec<Podcast> = all
         .into_iter()
         .filter(|p| {
-            // A missing listing is Unknown to reconcile: paused shows keep both
-            // their files and their last sync baselines, including unplayed episodes.
             if let Some(ids) = &selected {
-                return ids.contains(&p.id);
+                return ids.contains(&p.id) || records.iter().any(|r| r.item_id == p.id);
             }
             only.is_empty() || only.contains(&key(&p.title)) || records.iter().any(|r| r.item_id == p.id)
         })
@@ -521,7 +525,7 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
         run.confirm(change.dbid);
     }
 
-    let (queue, to_remove) = queue(&run, &listings, &tracks, &options);
+    let (queue, to_remove) = queue(&run, &excluded, &listings, &tracks, &options);
     for (episode, replaces) in queue {
         match replaces {
             Some(_) => preview.to_replace.push(episode),
@@ -531,7 +535,9 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
     let after = run.state();
     for record in &to_remove {
         let episode = find(&listings, &record.item_id, &record.episode_id);
-        let why = if record.finished || episode.is_some_and(|e| e.progress.is_some_and(|p| p.finished)) {
+        let why = if excluded.contains(&record.item_id) {
+            Why::Deselected
+        } else if record.finished || episode.is_some_and(|e| e.progress.is_some_and(|p| p.finished)) {
             Why::Finished
         } else if episode.is_none() {
             Why::Gone
@@ -550,6 +556,7 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
     }
     preview.bookkeeping = differs(&state, &after);
     Ok(Prepared {
+        excluded,
         choices,
         options,
         podcasts,
@@ -705,7 +712,7 @@ impl Job<'_> {
             return Ok(st.report);
         }
 
-        let (queue, to_remove) = queue(&run, listings, &tracks, options);
+        let (queue, to_remove) = queue(&run, &self.prepared.excluded, listings, &tracks, options);
         let mut state = run.state();
         for record in &to_remove {
             if self.cancelled() {
@@ -1329,8 +1336,8 @@ mod tests {
     }
 
     #[test]
-    fn picker_pauses_a_show_without_removing_or_updating_its_episodes() {
-        let server = FakeServer::new(2, &["a", "b"]);
+    fn deselection_removes_episodes_only_after_progress_syncs() {
+        let mut server = FakeServer::new(2, &["a", "b"]);
         let mut ipod = FakeIpod::new();
         sync(&server, &mut ipod, NOW).unwrap();
         let path = ipod.state_path().unwrap();
@@ -1345,18 +1352,29 @@ mod tests {
         let plan = check_with(&server, &ipod, &options(), NOW + 2 * MIN).unwrap();
         assert_eq!(plan.choices.len(), 2);
         assert!(plan.choices[0].selected && !plan.choices[1].selected);
-        assert!(plan.preview.to_remove.is_empty() && plan.preview.to_server.is_empty());
+        assert_eq!(plan.preview.to_remove.len(), 2);
+        assert!(plan.preview.to_remove.iter().all(|r| r.why == Why::Deselected));
+        assert_eq!(plan.preview.to_server.len(), 1);
+        assert_eq!(ipod.tracks.len(), 4);
+        server.bad_updates.push("b0".into());
         sync(&server, &mut ipod, NOW + 2 * MIN).unwrap();
         assert_eq!(ipod.on("a1").bookmark_ms, MIN);
         assert_eq!(ipod.on("b0").bookmark_ms, 2 * MIN);
-        assert_eq!(ipod.tracks.len(), 4);
+        assert_eq!(ipod.tracks.len(), 3);
         assert!(server.sent.borrow().is_empty());
+        server.bad_updates.clear();
+        assert_eq!(sync(&server, &mut ipod, NOW + 2 * MIN).unwrap().removed, 1);
+        assert_eq!(server.progress.borrow()["b0"].position_ms, 2 * MIN);
+        assert_eq!(ipod.tracks.len(), 2);
         saved.podcasts = Some(Default::default());
         saved.save(&path).unwrap();
         server.hear("a1", DURATION, true, NOW + 3 * MIN);
-        let paused = check_with(&server, &ipod, &options(), NOW + 4 * MIN).unwrap();
-        assert!(paused.preview.is_empty());
-        assert!(paused.choices.iter().all(|c| !c.selected));
+        let none = check_with(&server, &ipod, &options(), NOW + 4 * MIN).unwrap();
+        assert_eq!(none.preview.to_remove.len(), 2);
+        assert!(none.choices.iter().all(|c| !c.selected));
+        assert_eq!(sync(&server, &mut ipod, NOW + 4 * MIN).unwrap().removed, 2);
+        assert!(ipod.tracks.is_empty());
+        assert!(check_with(&server, &ipod, &options(), NOW + 5 * MIN).unwrap().preview.is_empty());
     }
 
     #[test]

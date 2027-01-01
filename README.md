@@ -70,8 +70,10 @@ Switch screens with the number keys, Tab or the mouse. `c` stops a sync and keep
 or click a row. `a` selects all, `u` selects none. Enter saves changes to
 `iPod_Control/wheelsync/selections.json` on this iPod and refreshes the preview.
 Esc discards changes. Saving the selection never starts a transfer. Unchecking
-a book or show pauses transfers and bookmark updates and leaves existing files
-on the iPod. Select it again to resume syncing.
+a book pauses transfers and bookmark updates. Books stay until you remove them
+manually. Unchecking a show schedules its wheelsync episodes for removal from
+the iPod on the next podcast sync, including partly heard episodes. Check the
+preview before syncing. If a progress update fails, that episode stays for retry.
 
 Without `[audiobookshelf]` nothing about podcasts appears. With it, a problem on one side does not hold up the other: if Audiobookshelf is down or you skip its password, the music is still copied, and the other way round.
 
@@ -116,7 +118,7 @@ Run it after you have listened, before you listen somewhere else.
 
 **What goes onto the iPod**
 
-- The newest unfinished episodes of each podcast, 5 unless you say otherwise. An episode you have begun stays until it is finished, even when newer ones arrive.
+- The newest unfinished episodes of each selected podcast, 5 unless you say otherwise. While the show is selected, an episode you have begun stays until it is finished, even when newer ones arrive.
 - Finished episodes are removed from the iPod, as are ones you have not begun once newer ones push them out, and ones deleted on the server.
 - Files the iPod cannot play (Opus, Ogg, FLAC and so on) are converted to AAC 128 kbit/s. Hours of audio take minutes to convert.
 - If the iPod is full, you are told. Nothing unfinished is removed to make room.
