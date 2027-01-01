@@ -86,6 +86,26 @@ fn bookmark_keys_preview_sources_without_syncing() {
 }
 
 #[test]
+fn saving_another_show_does_not_authorize_removing_a_returning_show() {
+    let (mut s, _) = ready(1, 2);
+    let show = |id: &str, selected| crate::selection::Choice {
+        id: id.into(), title: id.into(), selected, detail: String::new(),
+    };
+    s.handle_event(Event::PodcastsConfigured);
+    s.handle_event(Event::Podcasts(Some(Default::default())));
+    s.handle_event(Event::Shows(vec![show("A", true), show("B", false), show("C", true)]));
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('p'));
+    press(&mut s, KeyCode::Char(' '));
+    let mut saved = crate::selection::Selection::default();
+    let Some(Command::Select { choices, .. }) = press(&mut s, KeyCode::Enter).pop()
+        else { panic!("expected a selection save") };
+    saved.update_shows(choices);
+    assert_eq!(saved.deselected, ["A".to_string()].into());
+    assert_eq!(saved.podcasts.unwrap(), ["C".to_string()].into());
+}
+
+#[test]
 fn book_and_show_pickers_save_without_starting_a_sync() {
     let (mut s, _) = ready(1, 2);
     let choice = crate::selection::Choice {

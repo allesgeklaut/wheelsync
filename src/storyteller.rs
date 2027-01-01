@@ -498,7 +498,9 @@ impl Client {
                 );
                 let dir = tempfile::tempdir()?;
                 let input = dir.path().join("book.m4b");
-                let mut response = self.get(&format!("/{}/files?format=audiobook", book.uuid))?;
+                let response = self.get(&format!("/{}/files?format=audiobook", book.uuid));
+                if cancelled() { return Ok(false); }
+                let mut response = response?;
                 ensure!(
                     response.status().as_u16() == 200,
                     "audiobook download: {}",
@@ -526,11 +528,10 @@ impl Client {
                 } else {
                     None
                 };
-                ensure!(
-                    self.position(book)? == plan.position,
-                    "position changed during download; retry"
-                );
                 if cancelled() { return Ok(false); }
+                let current = self.position(book);
+                if cancelled() { return Ok(false); }
+                ensure!(current? == plan.position, "position changed during download; retry");
                 ipod.add_book(&NewEpisode {
                     title: book.title.clone(),
                     podcast: book.title.clone(),
@@ -622,7 +623,10 @@ fn download_until(input: &mut impl Read, output: &mut impl Write, cancel: &Atomi
     let mut buffer = vec![0; 128 * 1024];
     let mut total = 0;
     while !cancel.load(Ordering::Relaxed) {
-        let n = input.read(&mut buffer)?;
+        let read = input.read(&mut buffer);
+        // A blocked read can time out after the user has already cancelled.
+        if cancel.load(Ordering::Relaxed) { break; }
+        let n = read?;
         if n == 0 { break; }
         output.write_all(&buffer[..n])?;
         total += n as u64;
@@ -686,6 +690,22 @@ mod tests {
         ] {
             assert!(timeline.clip(bad).is_err());
         }
+    }
+
+    #[test]
+    fn cancelled_read_timeout_stops_without_hiding_real_timeouts() {
+        struct Timeout<'a>(&'a AtomicBool);
+        impl Read for Timeout<'_> {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.store(true, Ordering::Relaxed);
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut reader = Timeout(&cancel);
+        assert!(download_until(&mut reader, &mut std::io::sink(), &AtomicBool::new(false)).is_err());
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(download_until(&mut reader, &mut std::io::sink(), &cancel).unwrap(), 0);
     }
 
     #[test]

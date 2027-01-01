@@ -1805,7 +1805,12 @@ impl State {
                 self.message = None;
             }
             KeyCode::Enter if picker.dirty() => {
-                let choices = picker.rows.clone();
+                // Save checked defaults too, but only a checked → unchecked
+                // transition authorizes removing a podcast from the iPod.
+                let choices = picker.rows.iter().zip(picker.original.iter().copied())
+                    .filter(|(row, was_checked)| books || row.selected || *was_checked)
+                    .map(|(row, _)| row.clone())
+                    .collect();
                 return self.send(Op::Select, Command::Select { scope, choices });
             }
             _ if picker.dirty() => self.message = Some((false, "Enter to save your choices or Esc to discard.".into())),

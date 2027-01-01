@@ -127,10 +127,10 @@ Episodes that other programs put on the iPod are left alone. The Podcasts screen
 
 The config's `podcasts` list is the default until you save a selection. The saved
 list also applies to `wheelsync podcasts`. Newly added shows then start unchecked.
-Saving changes only updates shows listed in the picker. If a show disappears
-from the catalog, an earlier explicit deselection still applies. Older selection
-files recorded only checked shows: unlisted shows are left alone until you save
-the picker with those shows visible.
+Only changing a show from checked to unchecked schedules removal. Saving another
+change leaves already unchecked shows alone, including shows missing from older
+selection files. An earlier explicit deselection still applies if the show
+disappears from the catalog.
 
 In the terminal interface the Podcasts screen shows what would happen, and Enter there does it. Enter on the Sync screen does it too, before the music. It does not ask about finished episodes leaving the iPod, but says how many beforehand. On the command line:
 
@@ -187,8 +187,9 @@ the bookmark in either direction. If both sides changed, Auto leaves both
 positions alone until you choose a source. It never removes finished books. A cleared iPod
 bookmark (zero) does not reset the server or mark the book finished.
 A real Storyteller position of `0:00:00` can be chosen to rewind to the start.
-Cancelling stops a download between reads or interrupts conversion. A database
-write already in progress finishes before wheelsync stops.
+Cancelling stops a download after the current read or interrupts conversion.
+If copying the book to the iPod has started, wheelsync finishes the copy and
+database write before stopping.
 
 Use a single audio file such as an M4B. For aligned read-aloud books, wheelsync
 uses Storyteller's chapter times and sentence alignment. Resuming in Storyteller
