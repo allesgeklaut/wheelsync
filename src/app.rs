@@ -69,6 +69,7 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, Default)]
 pub struct BookReport {
+    pub cancelled: bool,
     pub synced: usize,
     pub added: usize,
     pub error: Option<String>,
@@ -659,20 +660,30 @@ impl Worker {
                 let client = self.storyteller.as_ref().context("Storyteller disconnected")?;
                 let ipod = self.ipod.as_mut().context("no iPod is open")?;
                 let adding = plan.download_bytes(&book).is_some();
-                if let Err(error) = client.apply(&book, ipod, plan, self.config.sync.artwork) {
-                    outcome.books.error = Some(format!("{}: {error:#}", book.title));
-                    self.reopen_ipod();
-                    usable = self.ipod.is_some();
-                    break;
+                match client.apply_until(&book, ipod, plan, self.config.sync.artwork, &self.cancel) {
+                    Ok(false) => break,
+                    Ok(true) if adding => outcome.books.added += 1,
+                    Ok(true) => outcome.books.synced += 1,
+                    Err(error) => {
+                        outcome.books.error = Some(format!("{}: {error:#}", book.title));
+                        self.reopen_ipod();
+                        usable = self.ipod.is_some();
+                        break;
+                    }
                 }
-                if adding { outcome.books.added += 1; } else { outcome.books.synced += 1; }
             }
+            outcome.books.cancelled = self.cancelled();
         }
         if podcasts && usable && !self.cancelled() {
-            let result = self.sync_podcasts();
-            self.episode_sources.clear();
-            usable = self.after_podcasts(&result);
-            outcome.podcasts = Some(result.map_err(|error| format!("{error:#}")));
+            // Reopening the device after an error invalidates all preview overrides.
+            if outcome.books.error.is_some() {
+                outcome.podcasts = Some(Err("Skipped after audiobook error. Review podcast bookmarks before syncing again.".into()));
+            } else {
+                let result = self.sync_podcasts();
+                self.episode_sources.clear();
+                usable = self.after_podcasts(&result);
+                outcome.podcasts = Some(result.map_err(|error| format!("{error:#}")));
+            }
         }
         if music && usable && !self.cancelled() {
             match self.sync_music() {
@@ -755,7 +766,7 @@ impl Worker {
         let mut saved = Selection::load(&path)?;
         match scope {
             Scope::Books => saved.books.extend(choices.into_iter().map(|c| (c.id, c.selected))),
-            Scope::Podcasts => saved.podcasts = Some(choices.into_iter().filter(|c| c.selected).map(|c| c.id).collect()),
+            Scope::Podcasts => saved.update_shows(choices),
             _ => bail!("invalid selection"),
         }
         saved.save(&path)?;

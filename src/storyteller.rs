@@ -5,7 +5,8 @@ use crate::ipod::{EpisodeTrack, Ipod, Marker, NewEpisode};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -426,7 +427,8 @@ impl Client {
             };
             let mut row = Bookmark {
                 id: identity, title: book.title.clone(), local: track.bookmark_ms,
-                remote: server_ms, timestamp: position.timestamp, conflict: local && remote,
+                remote: (!position.locator.is_null()).then_some(server_ms),
+                timestamp: position.timestamp, conflict: local && remote,
                 source: Source::Auto,
                 auto: match (local, remote) {
                     (true, true) => "Choose",
@@ -446,7 +448,7 @@ impl Client {
                 "both bookmarks changed; leaving both untouched"
             );
             if source == Source::Server || (source == Source::Auto && remote) {
-                ensure!(source == Source::Auto || server_ms > 0, "missing server bookmark");
+                ensure!(!position.locator.is_null(), "missing server bookmark");
                 Action::Pull(track.dbid, server_ms)
             } else if local || source == Source::Ipod {
                 let timeline = self.timeline(book)?;
@@ -475,10 +477,19 @@ impl Client {
     }
 
     pub fn apply(&self, book: &Book, ipod: &mut Ipod, plan: Plan, artwork: bool) -> Result<()> {
+        self.apply_until(book, ipod, plan, artwork, &AtomicBool::new(false)).map(|_| ())
+    }
+
+    /// False means cancelled before any write. Once a write starts, finish
+    /// recording it on both sides even if the user requests cancellation.
+    pub(crate) fn apply_until(&self, book: &Book, ipod: &mut Ipod, plan: Plan, artwork: bool,
+        cancel: &AtomicBool) -> Result<bool> {
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        if cancelled() { return Ok(false); }
         ipod.check_writable()?;
         let mut timestamp = plan.position.timestamp;
         match plan.action {
-            Action::Same => return Ok(()),
+            Action::Same => return Ok(true),
             Action::Add(ms) => {
                 let audio = &book.audiobook;
                 ensure!(
@@ -493,16 +504,19 @@ impl Client {
                     "audiobook download: {}",
                     response.status()
                 );
-                let bytes = std::io::copy(
+                let bytes = download_until(
                     &mut response.body_mut().as_reader().take(audio.file_size + 1),
                     &mut std::fs::File::create(&input)?,
+                    cancel,
                 )?;
+                if cancelled() { return Ok(false); }
                 ensure!(
                     bytes == audio.file_size,
                     "incomplete or multi-file audiobook download"
                 );
-                let (file, info) =
-                    crate::transcode::prepare_spoken(&input, dir.path(), &false.into())?;
+                let prepared = crate::transcode::prepare_spoken(&input, dir.path(), cancel);
+                if cancelled() { return Ok(false); }
+                let (file, info) = prepared?;
                 ensure!(
                     (info.duration_ms as f64 - audio.duration * 1000.).abs() < 2000.,
                     "download duration differs from Storyteller"
@@ -516,6 +530,7 @@ impl Client {
                     self.position(book)? == plan.position,
                     "position changed during download; retry"
                 );
+                if cancelled() { return Ok(false); }
                 ipod.add_book(&NewEpisode {
                     title: book.title.clone(),
                     podcast: book.title.clone(),
@@ -544,6 +559,7 @@ impl Client {
                     self.position(book)? == plan.position,
                     "position changed; retry"
                 );
+                if cancelled() { return Ok(false); }
                 ipod.set_book_position(id, ms, timestamp)?;
             }
             Action::Push {
@@ -556,6 +572,7 @@ impl Client {
                     timestamp > plan.position.timestamp && self.position(book)? == plan.position,
                     "position changed or clock is behind; retry"
                 );
+                if cancelled() { return Ok(false); }
                 let response = self
                     .agent
                     .post(format!("{}/{}/positions", self.root, book.uuid))
@@ -574,7 +591,8 @@ impl Client {
                 ipod.set_book_position(dbid, bookmark, timestamp)?;
             }
         }
-        ipod.save()
+        ipod.save()?;
+        Ok(true)
     }
 
     fn cover(&self, book: &Book, dir: &std::path::Path) -> Result<std::path::PathBuf> {
@@ -598,6 +616,18 @@ fn check_new_title(tracks: &[EpisodeTrack], title: &str) -> Result<()> {
         "an unmanaged copy with this title already exists"
     );
     Ok(())
+}
+
+fn download_until(input: &mut impl Read, output: &mut impl Write, cancel: &AtomicBool) -> Result<u64> {
+    let mut buffer = vec![0; 128 * 1024];
+    let mut total = 0;
+    while !cancel.load(Ordering::Relaxed) {
+        let n = input.read(&mut buffer)?;
+        if n == 0 { break; }
+        output.write_all(&buffer[..n])?;
+        total += n as u64;
+    }
+    Ok(total)
 }
 
 fn moved(track: &EpisodeTrack, marker: &Marker) -> bool {
@@ -656,6 +686,26 @@ mod tests {
         ] {
             assert!(timeline.clip(bad).is_err());
         }
+    }
+
+    #[test]
+    fn stops_downloading_between_chunks() {
+        let cancel = AtomicBool::new(false);
+        let mut reads = 0;
+        let mut input = std::io::repeat(1).take(4_000_000);
+        let mut output = std::io::Cursor::new(Vec::new());
+        struct Stop<'a>(&'a AtomicBool, &'a mut usize, &'a mut std::io::Cursor<Vec<u8>>);
+        impl Write for Stop<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                *self.1 += 1;
+                self.0.store(true, Ordering::Relaxed);
+                self.2.write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let n = download_until(&mut input, &mut Stop(&cancel, &mut reads, &mut output), &cancel).unwrap();
+        assert_eq!(reads, 1);
+        assert!(n > 0 && n < 4_000_000);
     }
 
     #[test]
@@ -746,7 +796,8 @@ mod tests {
                 } else if request.contains("/read/manifest") {
                     json!({"readingOrder":[{"href":"chapter.xhtml","type":"application/xhtml+xml","alternate":[]}]})
                 } else if request.contains("guided-navigation") {
-                    json!({"guided":[{"children":[{"textref":"chapter.xhtml#old","audioref":"Audio/00001-00002.mp4#t=15,25"},
+                    json!({"guided":[{"children":[{"textref":"chapter.xhtml#start","audioref":"Audio/00001-00001.mp4#t=0,15"},
+                        {"textref":"chapter.xhtml#old","audioref":"Audio/00001-00002.mp4#t=15,25"},
                         {"textref":"chapter.xhtml#new","audioref":"Audio/00001-00002.mp4#t=25,30"}]}]})
                 } else {
                     position.clone()
@@ -767,7 +818,7 @@ mod tests {
                     && position["locator"]["locations"]["fragments"][0] == "new"
                 {
                     position["timestamp"] = json!(position["timestamp"].as_u64().unwrap() + 1);
-                    position["locator"]["locations"]["fragments"][0] = json!("old");
+                    position["locator"]["locations"]["fragments"][0] = if manual { json!("start") } else { json!("old") };
                 }
             }
         });
@@ -790,15 +841,20 @@ mod tests {
             let mut rows = Vec::new();
             assert!(client.plan_with(&book, &ipod, &[], &mut rows).is_err());
             assert!(rows[0].conflict);
-            rows[0].source = crate::selection::Source::Server;
+            assert_eq!(rows[0].remote, Some(0));
+            assert!(rows[0].detail().contains("Server 0:00:00"));
+            rows[0].cycle();
+            rows[0].cycle();
+            assert_eq!(rows[0].source, crate::selection::Source::Server);
             client.plan_with(&book, &ipod, &rows, &mut Vec::new())?
         } else { client.plan(&book, &ipod)? };
-        assert!(matches!(plan.action, Action::Pull(_, 75000)));
+        let expected = if manual { 0 } else { 75000 };
+        assert!(matches!(plan.action, Action::Pull(_, ms) if ms == expected));
         client.apply(&book, &mut ipod, plan, false)?;
         drop(ipod);
         let mut ipod = Ipod::open(dir.path(), None)?;
-        assert_eq!(ipod.books()[0].bookmark_ms, 75000);
-        assert_eq!(ipod.books()[0].marker.as_ref().unwrap().position_ms, 75000);
+        assert_eq!(ipod.books()[0].bookmark_ms, expected);
+        assert_eq!(ipod.books()[0].marker.as_ref().unwrap().position_ms, expected);
         server.join().unwrap();
         ipod.remove(id)?;
         ipod.save()?;

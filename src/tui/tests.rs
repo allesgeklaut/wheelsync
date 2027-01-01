@@ -57,7 +57,7 @@ fn bookmark_keys_preview_sources_without_syncing() {
     use crate::selection::{Bookmark, Choice, Source};
     let (mut s, _) = ready(1, 2);
     let mut row = Bookmark {
-        id: "1".into(), title: "Winter Road".into(), local: 61000, remote: 95000,
+        id: "1".into(), title: "Winter Road".into(), local: 61000, remote: Some(95000),
         timestamp: 1, conflict: true, source: Source::Auto, auto: "Choose",
     };
     s.handle_event(Event::PodcastsConfigured);
@@ -141,6 +141,20 @@ fn storyteller_failure_does_not_block_music_or_claim_everything_is_current() {
     assert_eq!(s.home(), Home::Ready);
     assert!(screen(&mut s, 100, 26).contains("both bookmarks changed"));
     assert!(matches!(press(&mut s, KeyCode::Enter)[..], [Command::Sync(Scope::Everything)]));
+}
+
+#[test]
+fn book_only_cancellation_is_reported() {
+    let (mut s, _) = ready(1, 0);
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        changes: vec!["Winter Road".into()], ..Default::default()
+    }));
+    press(&mut s, KeyCode::Enter);
+    s.handle_event(Event::SyncDone(Outcome {
+        books: crate::app::BookReport { cancelled: true, ..Default::default() },
+        ..Default::default()
+    }));
+    assert!(s.summary.as_ref().unwrap().cancelled);
 }
 
 #[test]

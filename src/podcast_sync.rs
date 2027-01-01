@@ -450,7 +450,8 @@ pub(crate) fn check_overrides(client: &Client, ipod: &Ipod, options: &Options, o
 }
 
 fn check_sources(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms: u64, overrides: &[Bookmark]) -> Result<Prepared> {
-    let selected = crate::selection::Selection::load(&ipod.state_path()?)?.podcasts;
+    let saved = crate::selection::Selection::load(&ipod.state_path()?)?;
+    let selected = saved.podcasts;
     let mut options = options.clone();
     if selected.is_some() {
         options.only.clear();
@@ -460,6 +461,12 @@ fn check_sources(server: &dyn Server, ipod: &dyn Target, options: &Options, now_
     let records = records(&state, &tracks);
 
     let all = server.podcasts()?;
+    // Missing from a partial catalog or an older selection file is not consent
+    // to delete. Leave unlisted shows alone until the user saves their choice.
+    let excluded: HashSet<_> = saved.deselected.into_iter()
+        .filter(|id| selected.as_ref().is_some_and(|ids| !ids.contains(id)))
+        .collect();
+    let managed: HashSet<_> = records.iter().map(|r| r.item_id.as_str()).collect();
     let key = |title: &str| title.trim().to_lowercase();
     let only: HashSet<String> = options.only.iter().map(|t| key(t)).collect();
     let mut choices: Vec<_> = all.iter().map(|p| crate::selection::Choice {
@@ -473,16 +480,13 @@ fn check_sources(server: &dyn Server, ipod: &dyn Target, options: &Options, now_
     }).collect();
     choices.sort_by_cached_key(|c| key(&c.title));
     // Keep listings for deselected shows until their last bookmark has synced.
-    let excluded: HashSet<_> = choices.iter()
-        .filter(|c| selected.is_some() && !c.selected)
-        .map(|c| c.id.clone()).collect();
     let podcasts: Vec<Podcast> = all
         .into_iter()
         .filter(|p| {
             if let Some(ids) = &selected {
-                return ids.contains(&p.id) || records.iter().any(|r| r.item_id == p.id);
+                return ids.contains(&p.id) || (excluded.contains(&p.id) && managed.contains(p.id.as_str()));
             }
-            only.is_empty() || only.contains(&key(&p.title)) || records.iter().any(|r| r.item_id == p.id)
+            only.is_empty() || only.contains(&key(&p.title)) || managed.contains(p.id.as_str())
         })
         .collect();
     let listings = server.listings(&podcasts)?;
@@ -722,7 +726,17 @@ impl Job<'_> {
             }
         }
 
-        let sent = self.positions(&mut run, ipod, usable, &mut st)?;
+        let mut sent = HashSet::new();
+        let mut refused = false;
+        if let Err(error) = self.positions(&mut run, ipod, usable, &mut st, &mut sent) {
+            let deliberate = self.prepared.preview.to_remove.iter().any(|r| r.why == Why::Deselected);
+            if !error.is::<WrongLogin>() || !usable || !deliberate {
+                return Err(error);
+            }
+            // No more server requests. Only carry out removals already authorized.
+            refused = true;
+            st.report.failed.push(("Audiobookshelf login".into(), format!("{error:#}")));
+        }
         if !usable {
             st.report.cancelled = self.cancelled();
             return Ok(st.report);
@@ -733,6 +747,9 @@ impl Job<'_> {
         let mut warnings = Vec::new();
         let mut state = run.state();
         for record in &to_remove {
+            if refused && !self.prepared.excluded.contains(&record.item_id) {
+                continue;
+            }
             if self.cancelled() {
                 break;
             }
@@ -764,7 +781,7 @@ impl Job<'_> {
         if st.unsaved_removals == 0 {
             st.report.unsaved_positions = warnings;
         }
-        if committed {
+        if committed && !refused {
             self.copy(queue, ipod, &mut state, &mut st)?;
         }
         st.report.cancelled = self.cancelled();
@@ -779,8 +796,8 @@ impl Job<'_> {
         ipod: &mut dyn Target,
         usable: bool,
         st: &mut Run,
-    ) -> Result<HashSet<u64>> {
-        let mut sent = HashSet::new();
+        sent: &mut HashSet<u64>,
+    ) -> Result<()> {
         let mut failures = 0;
         for change in run.changes() {
             if self.cancelled() {
@@ -852,7 +869,7 @@ impl Job<'_> {
                 format!("the server failed {MAX_CONSECUTIVE} times in a row"),
             ));
         }
-        Ok(sent)
+        Ok(())
     }
 
     /// Copy the queued episodes, saving every few.
@@ -901,7 +918,14 @@ impl Job<'_> {
                     // The listing may be old by now; the bookmark should not be.
                     match self.server.progress(&episode.item_id, &episode.episode_id) {
                         Ok(fresh) => episode.progress = fresh,
-                        Err(e) if e.is::<WrongLogin>() => return Err(e),
+                        Err(e) if e.is::<WrongLogin>() => {
+                            if st.report.removed == 0 && st.report.added == 0 {
+                                return Err(e);
+                            }
+                            // Keep the committed removal report and flush any earlier copies.
+                            st.report.failed.push(("Audiobookshelf login".into(), format!("{e:#}")));
+                            break;
+                        }
                         Err(_) => {}
                     }
                     if kept.is_none() && episode.progress.is_some_and(|p| p.finished) {
@@ -1415,6 +1439,73 @@ mod tests {
     }
 
     #[test]
+    fn legacy_missing_show_is_neither_removed_nor_automatically_reenabled() {
+        let server = FakeServer::new(1, &["a", "b"]);
+        let mut ipod = FakeIpod::new();
+        sync(&server, &mut ipod, NOW).unwrap();
+        let path = ipod.state_path().unwrap().with_file_name("selections.json");
+        fs::write(path, r#"{"podcasts":["a"],"books":{}}"#).unwrap();
+        ipod.on("b0").bookmark_ms = MIN;
+        let plan = check_with(&server, &ipod, &options(), NOW + MIN).unwrap();
+        assert!(plan.preview.to_remove.is_empty() && plan.preview.to_server.is_empty());
+        assert!(plan.choices.iter().any(|c| c.id == "b" && !c.selected));
+    }
+
+    #[test]
+    fn partial_catalog_preserves_both_selected_and_deselected_shows() {
+        let server = FakeServer::new(1, &["a", "b", "c"]);
+        let mut ipod = FakeIpod::new();
+        sync(&server, &mut ipod, NOW).unwrap();
+        let path = ipod.state_path().unwrap();
+        let mut saved = crate::selection::Selection::default();
+        let mut rows = check_with(&server, &ipod, &options(), NOW).unwrap().choices;
+        rows.iter_mut().find(|r| r.id == "c").unwrap().selected = false;
+        saved.update_shows(rows);
+        saved.save(&path).unwrap();
+
+        let partial = FakeServer::new(1, &["a"]);
+        let mut rows = check_with(&partial, &ipod, &options(), NOW).unwrap().choices;
+        rows[0].selected = false;
+        saved.update_shows(rows);
+        saved.save(&path).unwrap();
+        assert!(saved.podcasts.unwrap().contains("b"));
+        let report = sync(&partial, &mut ipod, NOW + MIN).unwrap();
+        assert_eq!(report.removed, 2);
+        assert_eq!(ipod.titles(), ["b0"]);
+        let plan = check_with(&server, &ipod, &options(), NOW + MIN).unwrap();
+        assert!(plan.preview.to_remove.is_empty() && plan.preview.to_add.is_empty());
+        assert!(plan.choices.iter().all(|r| r.selected == (r.id == "b")));
+    }
+
+    #[test]
+    fn login_refusal_keeps_removal_warnings_and_stops_server_work() {
+        for during_positions in [true, false] {
+            let mut server = FakeServer::new(1, &["a", "b"]);
+            let mut ipod = FakeIpod::new();
+            sync(&server, &mut ipod, NOW).unwrap();
+            let mut rows = check_with(&server, &ipod, &options(), NOW).unwrap().choices;
+            rows.iter_mut().find(|r| r.id == "b").unwrap().selected = false;
+            let mut saved = crate::selection::Selection::default();
+            saved.update_shows(rows);
+            saved.save(&ipod.state_path().unwrap()).unwrap();
+            server.episodes.push(("a", "a1".into(), 200));
+            ipod.on("b0").bookmark_ms = if during_positions { MIN } else { 2000 };
+            if during_positions {
+                server.hear("a0", DURATION, true, NOW + MIN);
+            }
+            let reads = server.reads.get();
+            server.refused_after = Some(reads);
+            let report = sync(&server, &mut ipod, NOW + 2 * MIN).unwrap();
+            assert_eq!(server.reads.get(), reads + 1);
+            assert_eq!(report.removed, 1);
+            assert_eq!(report.unsaved_positions, ["B - b0"]);
+            assert_eq!(report.failed[0].0, "Audiobookshelf login");
+            assert_eq!(ipod.titles(), ["a0"]);
+            assert!(server.sent.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn deselection_removes_episodes_even_when_progress_sync_fails() {
         let mut server = FakeServer::new(2, &["a", "b"]);
         let mut ipod = FakeIpod::new();
@@ -1422,6 +1513,7 @@ mod tests {
         let path = ipod.state_path().unwrap();
         let mut saved = crate::selection::Selection {
             podcasts: Some(["a".to_string()].into()),
+            deselected: ["b".to_string()].into(),
             ..Default::default()
         };
         saved.save(&path).unwrap();
@@ -1445,6 +1537,7 @@ mod tests {
         assert!(server.progress.borrow()["b1"].finished);
         assert_eq!(ipod.tracks.len(), 2);
         saved.podcasts = Some(Default::default());
+        saved.deselected.insert("a".into());
         saved.save(&path).unwrap();
         server.hear("a1", DURATION, true, NOW + 3 * MIN);
         ipod.on("a0").bookmark_ms = 2 * MIN;
@@ -1468,7 +1561,7 @@ mod tests {
         server.progress.borrow_mut().remove("a0");
         ipod.on("a1").bookmark_ms = 2_000;
         crate::selection::Selection {
-            podcasts: Some(Default::default()), ..Default::default()
+            podcasts: Some(Default::default()), deselected: ["a".to_string()].into(), ..Default::default()
         }.save(&ipod.state_path().unwrap()).unwrap();
         let report = sync(&server, &mut ipod, NOW + MIN).unwrap();
         assert_eq!(report.removed, 2);

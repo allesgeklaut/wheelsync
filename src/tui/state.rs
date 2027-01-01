@@ -229,7 +229,7 @@ impl Summary {
         if let Some(Ok(report)) = outcome.music {
             s.music = report;
         }
-        s.cancelled = s.music.cancelled || s.podcasts.cancelled;
+        s.cancelled = outcome.books.cancelled || s.music.cancelled || s.podcasts.cancelled;
         s.failed.sort_by_key(|f| f.name != STOPPED_EARLY);
         // A full or vanished iPod matters more than too many failures in a row.
         s.stopped = s
@@ -1774,7 +1774,7 @@ impl State {
             let rows = if books { &self.book_positions } else { &self.episode_positions };
             if let Some(mut row) = picker.rows.get(picker.scroll.selected)
                 .and_then(|c| rows.iter().find(|r| r.id == c.id)).cloned() {
-                if row.local == row.remote && !row.conflict {
+                if Some(row.local) == row.remote && !row.conflict {
                     self.note(false, "Both positions already match.");
                     return Vec::new();
                 }
@@ -1895,8 +1895,7 @@ impl State {
         Vec::new()
     }
 
-    /// Syncing removes only finished and outdated episodes, which the screen has said,
-    /// so it starts at once unless something needs a decision.
+    /// The preview includes finished, outdated and deselected episodes.
     fn request_sync(&mut self, scope: Scope) -> Vec<Command> {
         let compared = (matches!(scope, Scope::Music | Scope::Everything) && self.music_plan().is_some())
             || (matches!(scope, Scope::Books | Scope::Everything) && self.books.is_some())

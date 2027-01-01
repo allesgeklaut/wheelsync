@@ -19,7 +19,7 @@ pub struct Bookmark {
     pub id: String,
     pub title: String,
     pub local: u64,
-    pub remote: u64,
+    pub remote: Option<u64>,
     pub timestamp: u64,
     pub conflict: bool,
     pub source: Source,
@@ -30,13 +30,13 @@ impl Bookmark {
     pub fn cycle(&mut self) {
         self.source = match self.source {
             Source::Auto if self.local > 0 => Source::Ipod,
-            Source::Auto | Source::Ipod if self.remote > 0 => Source::Server,
+            Source::Auto | Source::Ipod if self.remote.is_some() => Source::Server,
             _ => Source::Auto,
         };
     }
 
     pub fn detail(&self) -> String {
-        let time = |ms: u64| if ms == 0 { "—".into() } else {
+        let time = |ms: u64| {
             format!("{}:{:02}:{:02}", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60)
         };
         let mode = match self.source {
@@ -45,7 +45,9 @@ impl Bookmark {
             Source::Server => "Server ↓",
         };
         let flag = if self.conflict { "⚠ " } else { "" };
-        format!("{flag}{mode}  iPod {}  Server {}", time(self.local), time(self.remote))
+        let local = if self.local == 0 { "—".into() } else { time(self.local) };
+        let remote = self.remote.map(time).unwrap_or_else(|| "—".into());
+        format!("{flag}{mode}  iPod {local}  Server {remote}")
     }
 }
 
@@ -62,11 +64,27 @@ pub struct Choice {
 pub(crate) struct Selection {
     /// None follows the config. Some(empty) means no shows.
     pub podcasts: Option<BTreeSet<String>>,
+    /// Only an explicit unchecked row authorizes removing a managed show.
+    #[serde(default)]
+    pub deselected: BTreeSet<String>,
     /// Account-qualified Storyteller identities. Unlisted titles follow the iPod.
     pub books: BTreeMap<String, bool>,
 }
 
 impl Selection {
+    pub fn update_shows(&mut self, choices: Vec<Choice>) {
+        let selected = self.podcasts.get_or_insert_with(BTreeSet::new);
+        for choice in choices {
+            if choice.selected {
+                self.deselected.remove(&choice.id);
+                selected.insert(choice.id);
+            } else {
+                selected.remove(&choice.id);
+                self.deselected.insert(choice.id);
+            }
+        }
+    }
+
     pub fn load(state: &Path) -> Result<Self> {
         let path = state.with_file_name("selections.json");
         let file = match std::fs::File::open(&path) {

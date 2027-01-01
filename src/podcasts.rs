@@ -78,7 +78,7 @@ pub struct Episode {
 }
 
 /// What the server said about one podcast. An `Err`, or no episodes at all, means
-/// nothing is known, and none of its episodes leave the iPod.
+/// nothing is known; only explicitly deselected shows can leave the iPod.
 #[derive(Debug, Clone)]
 pub struct Listing {
     pub item_id: String,
@@ -449,7 +449,7 @@ pub(crate) fn reconcile_with(records: &[Record], ipod: &[IpodEpisode], server: &
                 let mut row = Bookmark {
                     id: record.dbid.to_string(),
                     title: format!("{} · {}", episode.podcast, record.title),
-                    local, remote: theirs, timestamp: remote.last_update_ms,
+                    local, remote: (theirs > 0).then_some(theirs), timestamp: remote.last_update_ms,
                     conflict: local > 0 && theirs > 0 && local.abs_diff(theirs) > MOVED_MS
                         && local.abs_diff(record.bookmark_ms) > MOVED_MS
                         && theirs.abs_diff(record.position_ms) > MOVED_MS,
