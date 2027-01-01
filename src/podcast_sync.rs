@@ -15,6 +15,7 @@ use crate::audiobookshelf::{Client, WrongLogin};
 use crate::config::Audiobookshelf;
 use crate::ipod::{EpisodeTrack, Ipod, Marker, NewEpisode};
 use crate::model::AudioInfo;
+use crate::selection::{Bookmark, Source};
 use crate::podcasts::{
     self, Action, Episode, IpodEpisode, Listing, Podcast, ProgressUpdate, Reconciled, Record, Side, State,
 };
@@ -162,6 +163,7 @@ impl Preview {
 /// What `check` found out; `run` carries it out.
 #[derive(Debug, Clone)]
 pub struct Prepared {
+    pub(crate) bookmarks: Vec<Bookmark>,
     excluded: HashSet<String>,
     pub choices: Vec<crate::selection::Choice>,
     options: Options,
@@ -438,6 +440,14 @@ fn queue(
 }
 
 fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms: u64) -> Result<Prepared> {
+    check_sources(server, ipod, options, now_ms, &[])
+}
+
+pub(crate) fn check_overrides(client: &Client, ipod: &Ipod, options: &Options, overrides: &[Bookmark]) -> Result<Prepared> {
+    check_sources(client, ipod, options, now_ms(), overrides)
+}
+
+fn check_sources(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms: u64, overrides: &[Bookmark]) -> Result<Prepared> {
     let selected = crate::selection::Selection::load(&ipod.state_path()?)?.podcasts;
     let mut options = options.clone();
     if selected.is_some() {
@@ -502,7 +512,8 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
     }
 
     // As `run` does it, taking it that every change works out.
-    let mut run = podcasts::reconcile(&records, &ipod_side(&tracks), &listings, now_ms);
+    let mut run = podcasts::reconcile_with(&records, &ipod_side(&tracks), &listings, now_ms, overrides);
+    anyhow::ensure!(overrides.iter().all(|r| run.bookmarks.contains(r)), "Podcast progress changed. Refresh with r before syncing.");
     for change in run.changes() {
         let position = |position_ms, finished| Position {
             podcast: podcast_title(&listings, &change.item_id),
@@ -556,6 +567,7 @@ fn check_with(server: &dyn Server, ipod: &dyn Target, options: &Options, now_ms:
     }
     preview.bookkeeping = differs(&state, &after);
     Ok(Prepared {
+        bookmarks: run.bookmarks,
         excluded,
         choices,
         options,
@@ -667,7 +679,9 @@ impl Job<'_> {
         let saved = State::load(&path)?;
         let tracks = ipod.episodes();
         let records = records(&saved, &tracks);
-        let mut run = podcasts::reconcile(&records, &ipod_side(&tracks), listings, self.now_ms);
+        let overrides: Vec<_> = self.prepared.bookmarks.iter().filter(|r| r.source != Source::Auto).cloned().collect();
+        let mut run = podcasts::reconcile_with(&records, &ipod_side(&tracks), listings, self.now_ms, &overrides);
+        anyhow::ensure!(overrides.iter().all(|r| run.bookmarks.contains(r)), "iPod progress changed. Refresh before syncing.");
         let mut st = Run {
             report: Report::default(),
             progress: Progress {
@@ -765,7 +779,14 @@ impl Job<'_> {
                 Side::Ipod { position_ms } => Some(Action::SetBookmark { position_ms }),
                 Side::Server if failures >= MAX_CONSECUTIVE => continue,
                 Side::Server => match self.server.progress(&change.item_id, &change.episode_id) {
-                    Ok(fresh) => run.recheck(change.dbid, fresh.as_ref()),
+                    Ok(fresh) => {
+                        let action = run.recheck(change.dbid, fresh.as_ref());
+                        if action.is_none() && run.bookmarks.iter().any(|r| r.source != Source::Auto && r.id == change.dbid.to_string()) {
+                            st.report.failed.push((name, "Progress changed; review again.".into()));
+                            continue;
+                        }
+                        action
+                    }
                     Err(e) if e.is::<WrongLogin>() => return Err(e),
                     Err(e) => {
                         failures += 1;
@@ -1333,6 +1354,44 @@ mod tests {
 
     fn sync(server: &FakeServer, ipod: &mut FakeIpod, now: u64) -> Result<Report> {
         sync_until(server, ipod, &options(), now, &|_| false)
+    }
+
+    #[test]
+    fn episode_sources_can_rewind_either_side_and_reject_stale_progress() {
+        let server = FakeServer::new(3, &["a"]);
+        let mut ipod = FakeIpod::new();
+        let mut opts = options();
+        opts.per_podcast = 3;
+        sync_until(&server, &mut ipod, &opts, NOW, &|_| false).unwrap();
+        for (id, local, remote) in [("a0", 2, 4), ("a1", 5, 3), ("a2", 1, 3)] {
+            ipod.on(id).bookmark_ms = local * MIN;
+            server.hear(id, remote * MIN, false, NOW + MIN);
+        }
+        let now = NOW + 2 * MIN;
+        let mut rows = check_with(&server, &ipod, &opts, now).unwrap().bookmarks;
+        assert_eq!(rows.len(), 3);
+        for row in &mut rows {
+            assert!(row.conflict);
+            row.cycle();
+            if row.title.ends_with("a1") { row.cycle(); }
+        }
+        let plan = check_sources(&server, &ipod, &opts, now, &rows).unwrap();
+        assert_eq!((plan.preview.to_server.len(), plan.preview.to_ipod.len()), (2, 1));
+        server.hear("a2", 7 * MIN, false, now);
+        assert!(check_sources(&server, &ipod, &opts, now, &rows).is_err());
+        let cache = tempfile::tempdir().unwrap();
+        let job = Job {
+            prepared: &plan, server: &server, cancel: &AtomicBool::new(false),
+            prepare: &fake_prepare, cache: cache.path(), now_ms: now,
+        };
+        let report = job.run(&mut ipod, &mut |_| {}).unwrap();
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(server.progress.borrow()["a0"].position_ms, 2 * MIN);
+        assert_eq!(ipod.on("a1").bookmark_ms, 3 * MIN);
+        assert_eq!(server.progress.borrow()["a2"].position_ms, 7 * MIN);
+        let next = check_with(&server, &ipod, &opts, now + MIN).unwrap();
+        assert_eq!(next.bookmarks.len(), 1);
+        assert_eq!(next.bookmarks[0].source, Source::Auto);
     }
 
     #[test]

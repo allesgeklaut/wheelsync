@@ -386,6 +386,12 @@ impl Client {
     }
 
     pub fn plan(&self, book: &Book, ipod: &Ipod) -> Result<Plan> {
+        self.plan_with(book, ipod, &[], &mut Vec::new())
+    }
+
+    pub(crate) fn plan_with(&self, book: &Book, ipod: &Ipod,
+        overrides: &[crate::selection::Bookmark], rows: &mut Vec<crate::selection::Bookmark>) -> Result<Plan> {
+        use crate::selection::{Bookmark, Source};
         let audio = &book.audiobook;
         if let Some(fp) = &audio.fingerprint {
             ensure!(
@@ -413,16 +419,36 @@ impl Client {
             );
             let local = moved(track, marker);
             let remote = position.timestamp != marker.written_ms;
+            let server_ms = if remote {
+                self.bookmark(book, &self.timeline(book)?, &position.locator)?
+            } else {
+                marker.position_ms
+            };
+            let mut row = Bookmark {
+                id: identity, title: book.title.clone(), local: track.bookmark_ms,
+                remote: server_ms, timestamp: position.timestamp, conflict: local && remote,
+                source: Source::Auto,
+                auto: match (local, remote) {
+                    (true, true) => "Choose",
+                    (true, false) => "Auto ↑",
+                    (false, true) => "Auto ↓",
+                    _ => "Auto",
+                },
+            };
+            if let Some(saved) = overrides.iter().find(|r| r.id == row.id) {
+                row.source = saved.source;
+                ensure!(saved == &row, "bookmark changed; refresh with r");
+            }
+            let source = row.source;
+            rows.push(row);
             ensure!(
-                !(local && remote),
+                source != Source::Auto || !(local && remote),
                 "both bookmarks changed; leaving both untouched"
             );
-            if remote {
-                Action::Pull(
-                    track.dbid,
-                    self.bookmark(book, &self.timeline(book)?, &position.locator)?,
-                )
-            } else if local {
+            if source == Source::Server || (source == Source::Auto && remote) {
+                ensure!(source == Source::Auto || server_ms > 0, "missing server bookmark");
+                Action::Pull(track.dbid, server_ms)
+            } else if local || source == Source::Ipod {
                 let timeline = self.timeline(book)?;
                 let ms = track.bookmark_ms;
                 ensure!(
@@ -634,6 +660,11 @@ mod tests {
 
     #[test]
     fn aligned_book_round_trip() -> Result<()> {
+        aligned_round_trip(false)?;
+        aligned_round_trip(true)
+    }
+
+    fn aligned_round_trip(manual: bool) -> Result<()> {
         use crate::ipod::testing;
         let dir = tempfile::tempdir()?;
         testing::init_fake_ipod(dir.path(), "MA446")?;
@@ -684,7 +715,7 @@ mod tests {
             "uuid":"audio","duration":120.0,"fileSize":4096}}))?;
         let server = std::thread::spawn(move || {
             let mut position = json!({"timestamp":123,"locator":{"href":"chapter.xhtml","type":"application/xhtml+xml","locations":{"fragments":["old"]}}});
-            for _ in 0..12 {
+            for _ in 0..if manual { 19 } else { 12 } {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&socket);
                 let mut lines = reader.by_ref().lines().map(Result::unwrap);
@@ -744,11 +775,24 @@ mod tests {
         assert_eq!(catalog.len(), 2);
         assert!(catalog[0].1.selected);
         assert!(!catalog[1].1.selected);
-        let plan = client.plan(&book, &ipod)?;
+        let mut rows = Vec::new();
+        let plan = client.plan_with(&book, &ipod, &[], &mut rows)?;
+        assert!(matches!(plan.action, Action::Push { .. }));
+        let plan = if manual {
+            rows[0].cycle();
+            client.plan_with(&book, &ipod, &rows, &mut Vec::new())?
+        } else { plan };
         assert!(matches!(plan.action, Action::Push { .. }));
         client.apply(&book, &mut ipod, plan, false)?;
         assert_eq!(ipod.books()[0].marker.as_ref().unwrap().position_ms, 85200);
-        let plan = client.plan(&book, &ipod)?;
+        let plan = if manual {
+            testing::set_int(&mut ipod, id, "bookmark_time", 89000);
+            let mut rows = Vec::new();
+            assert!(client.plan_with(&book, &ipod, &[], &mut rows).is_err());
+            assert!(rows[0].conflict);
+            rows[0].source = crate::selection::Source::Server;
+            client.plan_with(&book, &ipod, &rows, &mut Vec::new())?
+        } else { client.plan(&book, &ipod)? };
         assert!(matches!(plan.action, Action::Pull(_, 75000)));
         client.apply(&book, &mut ipod, plan, false)?;
         drop(ipod);

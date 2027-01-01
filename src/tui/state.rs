@@ -5,7 +5,7 @@ use crate::app::{Command, Event, Login, Outcome, Scope};
 use crate::device::Space;
 use crate::model::{IpodTrack, ServerTrack};
 use crate::podcast_sync;
-use crate::selection::Choice;
+use crate::selection::{Bookmark, Choice};
 use crate::sync::{Progress, Report, Stage};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -474,6 +474,10 @@ pub struct State {
     pub book_picker: Picker,
     pub show_picker: Picker,
     pub choosing_shows: bool,
+    pub choosing_positions: bool,
+    pub episode_picker: Picker,
+    pub book_positions: Vec<Bookmark>,
+    episode_positions: Vec<Bookmark>,
     pub books: Option<crate::app::BookPreview>,
     /// What the running sync was asked for.
     pub scope: Scope,
@@ -579,6 +583,10 @@ impl State {
             book_picker: Picker::default(),
             show_picker: Picker::default(),
             choosing_shows: false,
+            choosing_positions: false,
+            episode_picker: Picker::default(),
+            book_positions: Vec::new(),
+            episode_positions: Vec::new(),
             books: None,
             scope: Scope::Everything,
             pod_progress: None,
@@ -896,6 +904,18 @@ impl State {
                 self.checking_books = true;
             }
             Event::Shows(choices) => self.show_picker.update(choices),
+            Event::Bookmarks(Scope::Books, rows) => self.book_positions = rows,
+            Event::Bookmarks(_, rows) => {
+                self.episode_picker.update(rows.iter().map(|r| Choice {
+                    id: r.id.clone(), title: r.title.clone(), selected: false, detail: r.detail(),
+                }).collect());
+                if rows.is_empty() { self.choosing_positions = false; }
+                self.episode_positions = rows;
+            }
+            Event::BookmarkPreviewed => {
+                self.finish(Op::Select);
+                self.summary = None;
+            }
             Event::SelectionSaved => {
                 self.finish(Op::Select);
                 self.choosing_shows = false;
@@ -939,6 +959,8 @@ impl State {
                 }
             }
             Event::PodcastsFailed(why) => {
+                self.choosing_positions = false;
+                self.episode_picker = Picker::default();
                 self.show_picker = Picker::default();
                 self.choosing_shows = false;
                 let why = clean(&why);
@@ -1334,6 +1356,10 @@ impl State {
     }
 
     fn clear_pickers(&mut self) {
+        self.choosing_positions = false;
+        self.episode_picker = Picker::default();
+        self.book_positions.clear();
+        self.episode_positions.clear();
         self.book_picker = Picker::default();
         self.show_picker = Picker::default();
         self.choosing_shows = false;
@@ -1580,10 +1606,11 @@ impl State {
     /// Select a line; a second click opens an album or marks a song.
     fn click_line(&mut self, i: usize, column: u16) {
         if self.picking() && !self.busy() {
+            let positions = self.view == View::Podcasts && self.choosing_positions;
             let picker = self.picker_mut();
             if let Some(row) = picker.rows.get_mut(i) {
                 picker.scroll.selected = i;
-                row.selected = !row.selected;
+                if !positions { row.selected = !row.selected; }
             }
             return;
         }
@@ -1722,22 +1749,44 @@ impl State {
     }
 
     pub fn picking(&self) -> bool {
-        self.view == View::Books || (self.view == View::Podcasts && self.choosing_shows)
+        self.view == View::Books || (self.view == View::Podcasts && (self.choosing_shows || self.choosing_positions))
     }
 
     pub fn picker(&self) -> &Picker {
-        if self.view == View::Books { &self.book_picker } else { &self.show_picker }
+        if self.view == View::Books { &self.book_picker }
+        else if self.choosing_positions { &self.episode_picker } else { &self.show_picker }
     }
 
     pub fn picker_mut(&mut self) -> &mut Picker {
-        if self.view == View::Books { &mut self.book_picker } else { &mut self.show_picker }
+        if self.view == View::Books { &mut self.book_picker }
+        else if self.choosing_positions { &mut self.episode_picker } else { &mut self.show_picker }
     }
 
     fn picker_key(&mut self, code: KeyCode) -> Vec<Command> {
         let books = self.view == View::Books;
         let scope = if books { Scope::Books } else { Scope::Podcasts };
+        let positions = !books && self.choosing_positions;
+        if (books || positions) && code == KeyCode::Char('b') && !self.picker().dirty() {
+            let picker = self.picker();
+            let rows = if books { &self.book_positions } else { &self.episode_positions };
+            if let Some(mut row) = picker.rows.get(picker.scroll.selected)
+                .and_then(|c| rows.iter().find(|r| r.id == c.id)).cloned() {
+                if row.local == row.remote && !row.conflict {
+                    self.note(false, "Both positions already match.");
+                    return Vec::new();
+                }
+                row.cycle();
+                return self.send(Op::Select, Command::Bookmark(scope, row));
+            }
+            self.note(false, "Select a linked book and save first.");
+            return Vec::new();
+        }
         let picker = self.picker_mut();
         if picker.scroll.step(code, picker.rows.len()) { return Vec::new(); }
+        if positions {
+            if matches!(code, KeyCode::Esc | KeyCode::Enter) { self.choosing_positions = false; }
+            return Vec::new();
+        }
         match code {
             KeyCode::Char(' ') => {
                 if let Some(row) = picker.rows.get_mut(picker.scroll.selected) {
@@ -1773,6 +1822,10 @@ impl State {
         }
         let link = self.pod.as_ref().map(|p| p.link);
         let commands = match code {
+            KeyCode::Char('b') if !self.busy() && !self.episode_picker.rows.is_empty() => {
+                self.choosing_positions = true;
+                Vec::new()
+            }
             KeyCode::Char('p') if !self.busy() && !self.show_picker.rows.is_empty() => {
                 self.choosing_shows = true;
                 Vec::new()

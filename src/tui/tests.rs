@@ -53,6 +53,39 @@ pub(super) fn ipod_event(tracks: Vec<IpodTrack>) -> Event {
 }
 
 #[test]
+fn bookmark_keys_preview_sources_without_syncing() {
+    use crate::selection::{Bookmark, Choice, Source};
+    let (mut s, _) = ready(1, 2);
+    let mut row = Bookmark {
+        id: "1".into(), title: "Winter Road".into(), local: 61000, remote: 95000,
+        timestamp: 1, conflict: true, source: Source::Auto, auto: "Choose",
+    };
+    s.handle_event(Event::PodcastsConfigured);
+    s.handle_event(Event::Podcasts(Some(Default::default())));
+    s.handle_event(Event::Bookmarks(Scope::Books, vec![row.clone()]));
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        choices: vec![Choice { id: row.id.clone(), title: row.title.clone(), selected: true, detail: row.detail() }],
+        ..Default::default()
+    }));
+    press(&mut s, KeyCode::Char('3'));
+    let view = screen(&mut s, 80, 24);
+    assert!(view.contains("Choose") && view.contains("0:01:35"), "{view}");
+    assert!(matches!(&press(&mut s, KeyCode::Char('b'))[..],
+        [Command::Bookmark(Scope::Books, b)] if b.source == Source::Ipod));
+    s.handle_event(Event::BookmarkPreviewed);
+    row.cycle();
+    s.handle_event(Event::Bookmarks(Scope::Podcasts, vec![row]));
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('b'));
+    assert!(screen(&mut s, 80, 24).contains("Episode bookmarks"));
+    assert!(matches!(&press(&mut s, KeyCode::Char('b'))[..],
+        [Command::Bookmark(Scope::Podcasts, b)] if b.source == Source::Server));
+    s.handle_event(Event::BookmarkPreviewed);
+    press(&mut s, KeyCode::Esc);
+    assert!(!s.picking());
+}
+
+#[test]
 fn book_and_show_pickers_save_without_starting_a_sync() {
     let (mut s, _) = ready(1, 2);
     let choice = crate::selection::Choice {

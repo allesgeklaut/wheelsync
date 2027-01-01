@@ -75,6 +75,21 @@ manually. Unchecking a show schedules its wheelsync episodes for removal from
 the iPod on the next podcast sync, including partly heard episodes. Check the
 preview before syncing. If a progress update fails, that episode stays for retry.
 
+**Choosing a listening position for one sync**
+
+On Books, highlight a selected book already synced by wheelsync and press `b`.
+On Podcasts, press `b` to see unfinished episodes with different positions,
+move with ↑/↓, then press `b` on an episode. Enter or Esc returns to the preview.
+
+`b` cycles through **Auto** (the usual rules), **iPod ↑** (send the iPod
+position to the server), and **Server ↓** (copy the server position to the
+iPod). Either choice can rewind. Missing positions are skipped. A ⚠ marks
+items where both sides changed. Books wait for your decision; podcasts show
+the automatic direction unless you override it.
+
+Changing the source only updates the preview. Sync to apply it. Overrides
+clear after a sync attempt for that media type, on refresh (`r`), or on exit.
+
 Without `[audiobookshelf]` nothing about podcasts appears. With it, a problem on one side does not hold up the other: if Audiobookshelf is down or you skip its password, the music is still copied, and the other way round.
 
 ## What it does to your iPod
@@ -157,8 +172,8 @@ new titles there or use `wheelsync books --title` for a single book regardless
 of the selection. The first sync copies the file to the Audiobooks menu with its
 current bookmark. A matching title added by another program is left alone to
 protect its existing bookmark. Later syncs move
-the bookmark in either direction. If both sides changed, wheelsync stops and
-leaves both positions alone. It never removes finished books. A cleared iPod
+the bookmark in either direction. If both sides changed, Auto leaves both
+positions alone until you choose a source. It never removes finished books. A cleared iPod
 bookmark (zero) does not reset the server or mark the book finished.
 
 Use a single audio file such as an M4B. For aligned read-aloud books, wheelsync

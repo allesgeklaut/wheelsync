@@ -14,6 +14,7 @@
 //!
 //! All times are Unix milliseconds.
 
+use crate::selection::{Bookmark, Source};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -386,6 +387,7 @@ struct Item {
 }
 
 enum Pending {
+    Chosen { action: Action, then: Record, checked: bool },
     /// `checked` holds the update once the server has been asked again.
     Server { checked: Option<(ProgressUpdate, Record)> },
     Ipod { position_ms: u64, then: Record },
@@ -393,6 +395,7 @@ enum Pending {
 
 /// The outcome of `reconcile`: the records, and the changes still to be made.
 pub struct Reconciled {
+    pub(crate) bookmarks: Vec<Bookmark>,
     server: Vec<Listing>,
     items: Vec<Item>,
     dropped: Vec<Record>,
@@ -420,6 +423,12 @@ fn find<'a>(listings: &'a [Listing], item_id: &str, episode_id: &str) -> Found<'
 /// Only tracks with a record are looked at. A record whose track is no longer on the
 /// iPod is dropped; that does not make its episode finished.
 pub fn reconcile(records: &[Record], ipod: &[IpodEpisode], server: &[Listing], now_ms: u64) -> Reconciled {
+    reconcile_with(records, ipod, server, now_ms, &[])
+}
+
+pub(crate) fn reconcile_with(records: &[Record], ipod: &[IpodEpisode], server: &[Listing],
+    now_ms: u64, overrides: &[Bookmark]) -> Reconciled {
+    let mut bookmarks = Vec::new();
     let mut items = Vec::new();
     let mut dropped = Vec::new();
     for record in records {
@@ -430,7 +439,58 @@ pub fn reconcile(records: &[Record], ipod: &[IpodEpisode], server: &[Listing], n
         let mut item = Item { record: record.clone(), ipod: *track, duration_ms: 0, pending: None };
         if let Found::Present(episode) = find(server, &record.item_id, &record.episode_id) {
             item.duration_ms = episode.duration_ms;
-            match decide(record, track, episode.progress.as_ref(), episode.duration_ms, now_ms) {
+            let decision = decide(record, track, episode.progress.as_ref(), episode.duration_ms, now_ms);
+            let remote = episode.progress.unwrap_or_default();
+            let local = clamp(track.bookmark_ms, episode.duration_ms);
+            let theirs = clamp(remote.position_ms, episode.duration_ms);
+            let ended = track.play_count > record.play_count || (episode.duration_ms > 0
+                && episode.duration_ms - local < END_MS && local.abs_diff(record.bookmark_ms) > MOVED_MS);
+            if !ended && !remote.finished && !record.finished && local != theirs {
+                let mut row = Bookmark {
+                    id: record.dbid.to_string(),
+                    title: format!("{} · {}", episode.podcast, record.title),
+                    local, remote: theirs, timestamp: remote.last_update_ms,
+                    conflict: local > 0 && theirs > 0 && local.abs_diff(theirs) > MOVED_MS
+                        && local.abs_diff(record.bookmark_ms) > MOVED_MS
+                        && theirs.abs_diff(record.position_ms) > MOVED_MS,
+                    source: Source::Auto,
+                    auto: match decision {
+                        Decision::Server(..) => "Auto ↑",
+                        Decision::Ipod(..) => "Auto ↓",
+                        Decision::Keep(..) => "Auto",
+                    },
+                };
+                if let Some(saved) = overrides.iter().find(|r| r.id == row.id) {
+                    row.source = saved.source;
+                    if saved != &row { row.source = Source::Auto; }
+                }
+                let source = row.source;
+                bookmarks.push(row);
+                let position = match source {
+                    Source::Ipod => local,
+                    Source::Server => theirs,
+                    Source::Auto => 0,
+                };
+                if position > 0 {
+                    let mut then = record.clone();
+                    then.position_ms = position;
+                    then.bookmark_ms = position;
+                    then.synced_ms = now_ms;
+                    then.play_count = track.play_count;
+                    then.server_last_update_ms = remote.last_update_ms;
+                    let action = if source == Source::Ipod {
+                        then.server_last_update_ms = now_ms;
+                        Action::UpdateServer(ProgressUpdate {
+                            position_ms: position, duration_ms: episode.duration_ms,
+                            finished: false, last_update_ms: now_ms,
+                        })
+                    } else { Action::SetBookmark { position_ms: position } };
+                    item.pending = Some(Pending::Chosen { action, then, checked: false });
+                    items.push(item);
+                    continue;
+                }
+            }
+            match decision {
                 Decision::Keep(record) => item.record = record,
                 Decision::Server(..) => item.pending = Some(Pending::Server { checked: None }),
                 Decision::Ipod(position_ms, then) => {
@@ -440,7 +500,7 @@ pub fn reconcile(records: &[Record], ipod: &[IpodEpisode], server: &[Listing], n
         }
         items.push(item);
     }
-    Reconciled { server: server.to_vec(), items, dropped, now_ms }
+    Reconciled { server: server.to_vec(), items, dropped, now_ms, bookmarks }
 }
 
 impl Reconciled {
@@ -450,7 +510,7 @@ impl Reconciled {
             .iter()
             .filter_map(|item| {
                 let side = match item.pending.as_ref()? {
-                    Pending::Server { .. } => Side::Server,
+                    Pending::Server { .. } | Pending::Chosen { .. } => Side::Server,
                     Pending::Ipod { position_ms, .. } => Side::Ipod { position_ms: *position_ms },
                 };
                 Some(Change {
@@ -470,7 +530,13 @@ impl Reconciled {
     pub fn recheck(&mut self, dbid: u64, fresh: Option<&Progress>) -> Option<Action> {
         let now = self.now_ms;
         let item = self.items.iter_mut().find(|i| i.record.dbid == dbid)?;
-        match item.pending.as_ref()? {
+        match item.pending.as_mut()? {
+            Pending::Chosen { action, checked, .. } => {
+                let Found::Present(episode) = find(&self.server, &item.record.item_id, &item.record.episode_id)
+                    else { return None };
+                *checked = episode.progress.as_ref() == fresh;
+                return checked.then_some(*action);
+            }
             Pending::Ipod { position_ms, .. } => {
                 return Some(Action::SetBookmark { position_ms: *position_ms })
             }
@@ -500,6 +566,7 @@ impl Reconciled {
             return false;
         };
         let then = match &item.pending {
+            Some(Pending::Chosen { then, checked: true, .. }) => then,
             Some(Pending::Ipod { then, .. }) => then,
             Some(Pending::Server { checked: Some((_, then)) }) => then,
             _ => return false,

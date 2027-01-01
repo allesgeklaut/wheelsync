@@ -5,6 +5,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Auto,
+    Ipod,
+    Server,
+}
+
+/// One preview only. Never serialize a direction into the device preferences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub id: String,
+    pub title: String,
+    pub local: u64,
+    pub remote: u64,
+    pub timestamp: u64,
+    pub conflict: bool,
+    pub source: Source,
+    pub auto: &'static str,
+}
+
+impl Bookmark {
+    pub fn cycle(&mut self) {
+        self.source = match self.source {
+            Source::Auto if self.local > 0 => Source::Ipod,
+            Source::Auto | Source::Ipod if self.remote > 0 => Source::Server,
+            _ => Source::Auto,
+        };
+    }
+
+    pub fn detail(&self) -> String {
+        let time = |ms: u64| if ms == 0 { "—".into() } else {
+            format!("{}:{:02}:{:02}", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60)
+        };
+        let mode = match self.source {
+            Source::Auto => self.auto,
+            Source::Ipod => "iPod ↑",
+            Source::Server => "Server ↓",
+        };
+        let flag = if self.conflict { "⚠ " } else { "" };
+        format!("{flag}{mode}  iPod {}  Server {}", time(self.local), time(self.remote))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Choice {
     pub id: String,

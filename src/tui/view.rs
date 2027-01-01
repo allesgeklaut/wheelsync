@@ -459,10 +459,16 @@ impl State {
         let mut keys = Vec::new();
         if self.picking() && idle {
             let picker = self.picker();
+            if self.view == View::Podcasts && self.choosing_positions {
+                return (vec![("b", "Cycle source", ch('b')), ("Enter", "Back", enter)], true);
+            }
             if picker.rows.is_empty() {
                 keys.push(("r", "Check again", ch('r')));
             } else {
                 keys.push(("Space", "Toggle", ch(' ')));
+                if self.view == View::Books && !picker.dirty() && !self.book_positions.is_empty() {
+                    keys.push(("b", "Source", ch('b')));
+                }
                 if picker.dirty() {
                     keys.push(("Enter", "Save", enter));
                     keys.push(("Esc", "Undo", esc));
@@ -551,6 +557,9 @@ impl State {
                 if idle {
                     if !self.show_picker.rows.is_empty() {
                         keys.push(("p", "Choose shows", ch('p')));
+                    }
+                    if !self.episode_picker.rows.is_empty() {
+                        keys.push(("b", "Bookmarks", ch('b')));
                     }
                     if self.ipod.is_none() || !signed_in {
                         keys.push(("r", "Try again", ch('r')));
@@ -1754,7 +1763,10 @@ impl State {
 
     fn choice_list(&mut self, f: &mut Frame, area: Rect) {
         let books = self.view == View::Books;
-        let heading = if books { "Books · Storyteller" } else { "Choose shows · Audiobookshelf" };
+        let positions = !books && self.choosing_positions;
+        let heading = if books { "Books · Storyteller" } else if positions {
+            "Episode bookmarks · Audiobookshelf"
+        } else { "Choose shows · Audiobookshelf" };
         let area = self.panel(f, area, heading);
         let picker = self.picker();
         if picker.rows.is_empty() {
@@ -1772,11 +1784,17 @@ impl State {
             return;
         }
         let checked = picker.rows.iter().filter(|c| c.selected).count();
-        let status = if self.running(Op::Select) { "Saving…" }
+        let status = if self.running(Op::Select) { "Updating preview…" }
             else if !books { "Unchecked shows leave on next sync" }
             else if picker.dirty() { "Enter saves · Esc discards" }
             else { "Unchecked items stay on the iPod" };
-        put(f, area, 0, Line::styled(format!("{checked} of {} selected  ·  {status}", picker.rows.len()), bold()));
+        let summary = if positions {
+            "Next sync only · ↑ to server · ↓ to iPod · ⚠ both changed".to_string()
+        } else { format!("{checked} of {} selected  ·  {status}", picker.rows.len()) };
+        put(f, area, 0, Line::styled(summary, bold()));
+        if books && !self.book_positions.is_empty() {
+            put(f, area, 1, Line::raw("Next sync only · ↑ to server · ↓ to iPod · ⚠ both changed"));
+        }
         let list = below(area, 2);
         let picker = self.picker_mut();
         picker.scroll.follow(picker.rows.len(), list.height as usize);
@@ -1786,10 +1804,12 @@ impl State {
             let picker = self.picker();
             let row = &picker.rows[i];
             let current = picker.scroll.selected == i;
-            let detail = fit(&row.detail, width.saturating_sub(24).min(46));
+            let detail = fit(&row.detail, width.saturating_sub(16).min(52));
             let title = pad(&row.title, width.saturating_sub(8 + text::width(&detail)));
-            let label = format!("{} [{}] {title}  {detail}", if current { "›" } else { " " },
-                if row.selected { "x" } else { " " });
+            let mark = if current { "›" } else { " " };
+            let label = if positions { format!("{mark} {title}  {detail}") } else {
+                format!("{mark} [{}] {title}  {detail}", if row.selected { "x" } else { " " })
+            };
             put(f, list, y, Line::styled(label, if current { selected() } else { Style::new() }));
             self.hits.push((Rect { y: list.y + y as u16, height: 1, ..list }, Hit::Line(i)));
         }

@@ -633,6 +633,7 @@ impl Fake {
                 }
                 Command::Sync(scope) => self.sync(scope, &cancel),
                 Command::Select { .. } => self.send(Event::SelectionSaved),
+                Command::Bookmark(..) => self.send(Event::BookmarkPreviewed),
                 Command::Remove(dbids) => {
                     Self::pause(1_200);
                     let before = self.ipod.len();
