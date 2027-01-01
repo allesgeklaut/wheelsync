@@ -1607,6 +1607,9 @@ impl State {
                 &format!("{} missed", count(missed_songs + missed_episodes)),
                 "",
             )
+        } else if !report.podcasts.unsaved_positions.is_empty() {
+            w.say("Done with a bookmark warning. See History.", self.bad());
+            screen_text("⚠", "check", "History")
         } else {
             let what = match (report.had_music, report.had_podcasts) {
                 _ if report.books_synced + report.books_added > 0 => "iPod",
@@ -1631,6 +1634,9 @@ impl State {
             counts.push(format!("{} synced", plural(report.books_synced, "audiobook position")));
         }
         let p = &report.podcasts;
+        if !p.unsaved_positions.is_empty() {
+            counts.push(format!("⚠ {} removed with unconfirmed progress (see History)", plural(p.unsaved_positions.len(), "episode")));
+        }
         if p.updated_on_server > 0 {
             counts.push(format!(
                 "{} sent to Audiobookshelf",

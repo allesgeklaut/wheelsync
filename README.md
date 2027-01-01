@@ -73,7 +73,10 @@ Esc discards changes. Saving the selection never starts a transfer. Unchecking
 a book pauses transfers and bookmark updates. Books stay until you remove them
 manually. Unchecking a show schedules its wheelsync episodes for removal from
 the iPod on the next podcast sync, including partly heard episodes. Check the
-preview before syncing. If a progress update fails, that episode stays for retry.
+preview before syncing. Wheelsync tries to sync listening progress first. If
+it cannot confirm a bookmark, it still removes the deselected episode and warns
+you in the summary and History. Removal itself never clears server progress.
+Episodes of selected shows stay for retry if a progress update fails.
 
 **Choosing a listening position for one sync**
 

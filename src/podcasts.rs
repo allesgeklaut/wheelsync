@@ -8,7 +8,7 @@
 //!      returns, and `confirm` only if that worked;
 //!    - iPod side: set the bookmark, then `confirm`.
 //! 3. `Reconciled::select` says what to add and remove. It never removes an episode
-//!    whose change was not confirmed.
+//!    whose change was not confirmed, except when explicitly deselected in the TUI.
 //! 4. Start from `Reconciled::state`, drop what was removed, `add` what was copied
 //!    (`Record::added`), and `State::save`.
 //!
@@ -629,7 +629,7 @@ impl Reconciled {
         for item in &self.items {
             let record = &item.record;
             let first = present.insert((&record.item_id, &record.episode_id));
-            let remove = item.pending.is_none()
+            let remove = excluded.contains(&record.item_id) || item.pending.is_none()
                 && match find(server, &record.item_id, &record.episode_id) {
                     Found::Unknown => false,
                     Found::Gone => true,
@@ -639,8 +639,7 @@ impl Reconciled {
                             || record.bookmark_ms > 0
                             || item.ipod.bookmark_ms > 0;
                         // A second copy of an episode goes too.
-                        excluded.contains(&record.item_id)
-                            || !first
+                        !first
                             || finished(episode)
                             || !(heard || wanted.iter().any(|e| same(e, record)))
                     }

@@ -307,6 +307,19 @@ fn converted_episodes_are_counted_at_their_size_on_the_ipod() {
 }
 
 #[test]
+fn removed_episode_with_unsaved_progress_is_a_warning() {
+    let (mut s, _) = ready(5, preview());
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Enter);
+    let mut result = report();
+    result.unsaved_positions.push("Winter Road".into());
+    s.handle_event(finished(result, None));
+    says(&mut s, 80, 24, &["bookmark warning", "History"]);
+    press(&mut s, KeyCode::Char('4'));
+    says(&mut s, 80, 24, &["Winter Road"]);
+}
+
+#[test]
 fn enter_syncs_what_the_screen_shows() {
     let (mut s, _) = ready(5, preview());
     assert!(matches!(

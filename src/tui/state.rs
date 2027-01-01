@@ -1003,6 +1003,9 @@ impl State {
                 }
                 if summary.had_podcasts {
                     let p = &summary.podcasts;
+                    for episode in &p.unsaved_positions {
+                        self.push_log(true, format!("Removed without confirming listening progress: {}", clean(episode)), now);
+                    }
                     self.push_log(
                         false,
                         format!(

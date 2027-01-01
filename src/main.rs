@@ -515,6 +515,9 @@ fn run_podcasts(
     }
     if !preview.is_empty() || !report.failed.is_empty() {
         println!("{}", podcast_outcome(&report));
+        for episode in &report.unsaved_positions {
+            println!("Warning: removed without confirming listening progress: {}", clean(episode));
+        }
         for (episode, error) in &report.failed {
             println!("! {}: {}", clean(episode), clean(error));
         }
