@@ -289,6 +289,23 @@ fn music_added(outcome: &Outcome) -> usize {
 const SYNC: &[Command] = &[Command::Sync(Scope::Everything)];
 
 #[test]
+fn saving_no_shows_survives_reconnecting_and_keeps_music_available() {
+    let rig = Rig::new();
+    let podcasts = podcast_server(Arc::default());
+    let events = rig.run(music_server(), Some(podcasts), KEY, &[
+        Command::Select { scope: Scope::Podcasts, choices: vec![] },
+    ]);
+    assert!(events.iter().any(|e| matches!(e, Event::SelectionSaved)));
+    assert!(!events.iter().any(|e| matches!(e, Event::SyncDone(_))));
+    let events = rig.run(music_server(), Some(podcasts), KEY, SYNC);
+    assert!(events.iter().any(|e| matches!(e, Event::Shows(shows)
+        if !shows.is_empty() && shows.iter().all(|show| !show.selected))));
+    let result = outcome(&events);
+    assert_eq!(result.podcasts.as_ref().unwrap().as_ref().unwrap().added, 0);
+    assert_eq!(music_added(result), SONGS);
+}
+
+#[test]
 fn podcasts_are_copied_before_music_and_nothing_stays_stale() {
     let rig = Rig::new();
     let podcasts = podcast_server(Arc::default());

@@ -105,6 +105,7 @@ fn report() -> podcast_sync::Report {
 
 fn finished(podcasts: podcast_sync::Report, music: Option<Report>) -> Event {
     Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: Some(Ok(podcasts)),
         music: music.map(Ok),
     })
@@ -303,6 +304,19 @@ fn converted_episodes_are_counted_at_their_size_on_the_ipod() {
     let mut small = preview();
     small.to_add[1].size = 10_000_000;
     assert_eq!(PodPlan::new(&small).bytes, 100_000_000 + 112 * 60_000 * 16);
+}
+
+#[test]
+fn removed_episode_with_unsaved_progress_is_a_warning() {
+    let (mut s, _) = ready(5, preview());
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Enter);
+    let mut result = report();
+    result.unsaved_positions.push("Winter Road".into());
+    s.handle_event(finished(result, None));
+    says(&mut s, 80, 24, &["bookmark warning", "History"]);
+    press(&mut s, KeyCode::Char('4'));
+    says(&mut s, 80, 24, &["Winter Road"]);
 }
 
 #[test]
@@ -619,6 +633,7 @@ fn the_done_screen_tells_both_stories() {
     let (mut s, _) = ready(5, preview());
     press(&mut s, KeyCode::Enter);
     s.handle_event(Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: Some(Err("Audiobookshelf rejected the user name or password".into())),
         music: Some(Ok(Report {
             added: 5,
@@ -629,6 +644,7 @@ fn the_done_screen_tells_both_stories() {
     let (mut s, _) = ready(5, preview());
     press(&mut s, KeyCode::Enter);
     s.handle_event(Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: Some(Ok(report())),
         music: Some(Err("saving the iPod database failed".into())),
     }));

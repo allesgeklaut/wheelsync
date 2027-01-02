@@ -371,6 +371,15 @@ impl Ipod {
     /// Copy a podcast episode onto the iPod and add it to the in-memory database, under
     /// Podcasts.
     pub fn add_episode(&mut self, episode: &NewEpisode) -> Result<u64> {
+        self.add_spoken(episode, false)
+    }
+
+    /// Audiobooks use the same spoken audio metadata but no Podcasts playlist.
+    pub fn add_book(&mut self, book: &NewEpisode) -> Result<u64> {
+        self.add_spoken(book, true)
+    }
+
+    fn add_spoken(&mut self, episode: &NewEpisode, book: bool) -> Result<u64> {
         let artwork = episode.artwork.as_deref();
         let checked = self.check_file(&episode.file, &episode.audio, artwork)?;
         let title = c_string(&episode.title);
@@ -407,7 +416,7 @@ impl Ipod {
             &episode.file,
             artwork,
             |source, suffix, artwork, dbid, dest, err| unsafe {
-                ffi::ws_add_episode(handle, &new, source, suffix, artwork, dbid, dest, err)
+                ffi::ws_add_episode(handle, &new, book.into(), source, suffix, artwork, dbid, dest, err)
             },
         )
     }
@@ -500,13 +509,17 @@ impl Ipod {
     /// Every podcast episode on the iPod, whoever put it there. Looks at each file to
     /// say whether it is damaged.
     pub fn episodes(&self) -> Vec<EpisodeTrack> {
-        self.read_episodes(true)
+        self.read_spoken(true, false)
     }
 
-    fn read_episodes(&self, check_files: bool) -> Vec<EpisodeTrack> {
+    pub fn books(&self) -> Vec<EpisodeTrack> {
+        self.read_spoken(true, true)
+    }
+
+    fn read_spoken(&self, check_files: bool, books: bool) -> Vec<EpisodeTrack> {
         let mut count = 0;
         let array =
-            unsafe { ffi::ws_episodes(self.handle.as_ptr(), check_files.into(), &mut count) };
+            unsafe { ffi::ws_episodes(self.handle.as_ptr(), check_files.into(), books.into(), &mut count) };
         if array.is_null() {
             return Vec::new();
         }
@@ -535,15 +548,23 @@ impl Ipod {
 
     /// Set where an episode resumes, and note that in its marker.
     pub fn set_bookmark(&mut self, dbid: u64, position_ms: u64, now_ms: u64) -> Result<()> {
+        self.set_resume(dbid, position_ms, now_ms, false)
+    }
+
+    pub fn set_book_position(&mut self, dbid: u64, position_ms: u64, timestamp: u64) -> Result<()> {
+        self.set_resume(dbid, position_ms, timestamp, true)
+    }
+
+    fn set_resume(&mut self, dbid: u64, position_ms: u64, now_ms: u64, book: bool) -> Result<()> {
         self.check_writable()?;
         let track = self
-            .read_episodes(false)
+            .read_spoken(false, book)
             .into_iter()
             .find(|t| t.dbid == dbid)
-            .context("no such episode on the iPod")?;
+            .context("no such spoken audio track on the iPod")?;
         let mut marker = track
             .marker
-            .context("wheelsync did not put this episode on the iPod")?;
+            .context("wheelsync did not put this track on the iPod")?;
         marker.position_ms = position_ms;
         marker.play_count = track.play_count;
         marker.written_ms = now_ms;
@@ -927,6 +948,7 @@ pub(crate) mod ffi {
         pub fn ws_add_episode(
             h: *mut Handle,
             episode: *const NewEpisode,
+            book: i32,
             source: *const c_char,
             suffix_name: *const c_char,
             artwork: *const c_char,
@@ -934,7 +956,7 @@ pub(crate) mod ffi {
             dest: *mut *mut c_char,
             err: *mut *mut c_char,
         ) -> i32;
-        pub fn ws_episodes(h: *const Handle, check_files: i32, count: *mut usize) -> *mut Episode;
+        pub fn ws_episodes(h: *const Handle, check_files: i32, books: i32, count: *mut usize) -> *mut Episode;
         pub fn ws_episodes_free(episodes: *mut Episode);
         pub fn ws_set_bookmark(
             h: *mut Handle,

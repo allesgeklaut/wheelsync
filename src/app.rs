@@ -1,7 +1,7 @@
 //! Background worker behind the TUI. It alone owns the tunnel, the clients and the iPod.
 //!
-//! Music (Navidrome) and podcasts (Audiobookshelf) share the SSH connection and the
-//! open iPod, but each has its own login, its own messages and its own failures.
+//! Navidrome, Audiobookshelf and Storyteller share the SSH connection and the
+//! open iPod. Each has its own login and reports its own failures.
 use crate::audiobookshelf;
 use crate::config::{Audiobookshelf, Config};
 use crate::device::{self, Device, Space};
@@ -10,6 +10,8 @@ use crate::model::{IpodTrack, ServerTrack};
 use crate::plan::{self, Plan};
 use crate::podcast_sync;
 use crate::secrets::{self, Secret};
+use crate::selection::{Bookmark, Choice, Selection, Source};
+use crate::storyteller;
 use crate::subsonic::{Client, WrongLogin};
 use crate::sync::{self, Progress, Report};
 use crate::tunnel::{self, Auth, Routes, TunnelError};
@@ -32,6 +34,7 @@ pub enum Login {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Everything,
+    Books,
     Podcasts,
     Music,
 }
@@ -45,9 +48,11 @@ pub enum Command {
     Password { which: Login, value: String, remember: bool },
     /// Look for the iPod, mount it if necessary, read its tracks.
     OpenIpod,
-    /// Podcasts first (positions, removals, episodes), then new songs, damaged ones
+    /// Bookmarks, podcasts (positions, removals, episodes), then new songs, damaged ones
     /// and missing covers. Removes no songs.
     Sync(Scope),
+    Bookmark(Scope, Bookmark),
+    Select { scope: Scope, choices: Vec<Choice> },
     /// Remove these tracks (by dbid) from the iPod. The TUI has already confirmed.
     Remove(Vec<u64>),
     Eject,
@@ -57,8 +62,27 @@ pub enum Command {
 /// How a sync went. `None`: that part was not run.
 #[derive(Debug, Clone, Default)]
 pub struct Outcome {
+    pub books: BookReport,
     pub podcasts: Option<Result<podcast_sync::Report, String>>,
     pub music: Option<Result<Report, String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BookReport {
+    pub cancelled: bool,
+    pub synced: usize,
+    pub added: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BookPreview {
+    pub choices: Vec<Choice>,
+    pub bytes: u64,
+    pub downloads: usize,
+    pub linked: usize,
+    pub changes: Vec<String>,
+    pub problems: Vec<String>,
 }
 
 /// Worker to TUI.
@@ -69,7 +93,13 @@ pub enum Event {
     /// `retry` is true if the previous password was refused.
     NeedPassword { which: Login, retry: bool },
     Connected { server_tracks: usize },
-    Ipod { name: String, model: String, space: Space, tracks: Vec<IpodTrack> },
+    Ipod {
+        name: String,
+        model: String,
+        space: Space,
+        tracks: Vec<IpodTrack>,
+        books: Vec<crate::ipod::EpisodeTrack>,
+    },
     /// Sent whenever server and iPod are both known, and again after changes.
     Plan {
         /// New songs and replacements for damaged ones.
@@ -83,6 +113,12 @@ pub enum Event {
     },
     /// Sent first of all, and only if the config has an `[audiobookshelf]` section.
     PodcastsConfigured,
+    BooksChecking,
+    Books(BookPreview),
+    Shows(Vec<Choice>),
+    SelectionSaved,
+    Bookmarks(Scope, Vec<Bookmark>),
+    BookmarkPreviewed,
     /// The podcasts are being looked at again; `Podcasts` or `PodcastsFailed` follows.
     PodcastsChecking,
     /// What a podcast sync would do. `None`: signed in, but there is no iPod to compare.
@@ -144,9 +180,16 @@ pub fn worker_with(
         client: None,
         server: None,
         podcasts: None,
+        storyteller: None,
+        book_changes: Vec::new(),
+        book_sources: Vec::new(),
+        episode_sources: Vec::new(),
     };
     if worker.config.audiobookshelf.is_some() {
         worker.send(Event::PodcastsConfigured);
+    }
+    if worker.config.storyteller.is_some() {
+        worker.send(Event::BooksChecking);
     }
     while let Ok(command) = commands.recv() {
         if matches!(command, Command::Quit) {
@@ -176,7 +219,7 @@ struct Worker {
     audiobookshelf: Credential,
     device: Option<Device>,
     ipod: Option<Ipod>,
-    /// To the music server, and to Audiobookshelf if it is configured.
+    /// Music, then the optional podcast and audiobook servers, in that order.
     routes: Option<Routes>,
     /// A server could not be reached: the tunnel may be dead, so open a new one.
     reconnect: bool,
@@ -184,6 +227,10 @@ struct Worker {
     server: Option<Vec<ServerTrack>>,
     /// Signed in to Audiobookshelf.
     podcasts: Option<audiobookshelf::Client>,
+    storyteller: Option<storyteller::Client>,
+    book_changes: Vec<(storyteller::Book, storyteller::Plan)>,
+    book_sources: Vec<Bookmark>,
+    episode_sources: Vec<Bookmark>,
 }
 
 impl Worker {
@@ -216,6 +263,19 @@ impl Worker {
             }
             Command::OpenIpod => self.open_ipod(),
             Command::Sync(scope) => self.sync(scope),
+            Command::Bookmark(scope, row) => {
+                let sources = match scope {
+                    Scope::Books => &mut self.book_sources,
+                    Scope::Podcasts => &mut self.episode_sources,
+                    _ => bail!("invalid bookmark scope"),
+                };
+                sources.retain(|r| r.id != row.id);
+                if row.source != Source::Auto { sources.push(row); }
+                if scope == Scope::Books { self.check_books(); } else { self.check_podcasts(); }
+                self.send(Event::BookmarkPreviewed);
+                Ok(())
+            }
+            Command::Select { scope, choices } => self.select(scope, choices),
             Command::Remove(ids) => self.remove(&ids),
             Command::Eject => self.eject(),
             Command::Quit => Ok(()),
@@ -285,8 +345,12 @@ impl Worker {
     /// Both servers, one after the other. What goes wrong with one is reported for
     /// that one, and the other is still tried.
     fn connect(&mut self) -> Result<()> {
+        self.book_sources.clear();
+        self.episode_sources.clear();
         self.client = None;
         self.podcasts = None;
+        self.storyteller = None;
+        self.book_changes.clear();
         if std::mem::take(&mut self.reconnect) {
             self.routes = None;
         }
@@ -295,11 +359,21 @@ impl Worker {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(error) => {
+                    if self.config.storyteller.is_some() {
+                        self.books_failed(&error);
+                    }
                     if self.config.audiobookshelf.is_some() {
                         self.send(Event::PodcastsFailed(format!("{error:#}")));
                     }
                     return Err(error);
                 }
+            }
+        }
+        // Check before Connected finishes Op::Connect, even without podcasts.
+        if self.config.storyteller.is_some() {
+            self.status("Checking Storyteller audiobooks");
+            if let Err(error) = self.connect_books() {
+                self.books_failed(&error);
             }
         }
         // Sent here, before the podcasts, so that it is not taken for their failure.
@@ -313,6 +387,71 @@ impl Worker {
     fn base_url(&self, index: usize) -> Result<String> {
         let routes = self.routes.as_ref().context("there is no way to the server yet")?;
         routes.base_urls().get(index).cloned().context("there is no way to the server")
+    }
+
+    fn books_failed(&self, error: &anyhow::Error) {
+        self.send(Event::Books(BookPreview {
+            problems: vec![format!("{error:#}")],
+            ..Default::default()
+        }));
+    }
+
+    fn connect_books(&mut self) -> Result<()> {
+        let st = self.config.storyteller.as_ref().context("Storyteller not configured")?;
+        let base = self.base_url(1 + usize::from(self.config.audiobookshelf.is_some()))?;
+        let password = if self.hooks.keyring {
+            secrets::load_storyteller(&self.config.server, st)?
+        } else {
+            None
+        }.context("run wheelsync storyteller-login --remember first")?;
+        let token = storyteller::login(&base, &st.username, &password)?
+            .context("password refused; run wheelsync storyteller-login --remember")?;
+        self.storyteller = Some(storyteller::Client::new(&base, token, &st.username));
+        self.check_books();
+        Ok(())
+    }
+
+    fn check_books(&mut self) {
+        self.book_changes.clear();
+        let mut rows = Vec::new();
+        let Some(client) = &self.storyteller else { return };
+        let mut preview = BookPreview::default();
+        if let Some(ipod) = &self.ipod {
+            let books = match client.catalog(ipod) {
+                Ok(books) => books,
+                Err(error) => return self.books_failed(&error),
+            };
+            for (book, mut choice) in books {
+                if !choice.selected {
+                    preview.choices.push(choice);
+                    continue;
+                }
+                preview.linked += 1;
+                match client.plan_with(&book, ipod, &self.book_sources, &mut rows) {
+                    Ok(plan) if plan.changed() => {
+                        if let Some(bytes) = plan.download_bytes(&book) {
+                            preview.downloads += 1;
+                            preview.bytes = preview.bytes.saturating_add(bytes);
+                        }
+                        choice.detail = plan.description();
+                        preview.changes.push(format!("{}: {}", book.title, plan.description()));
+                        self.book_changes.push((book, plan));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        choice.detail = format!("⚠ {error}");
+                        preview.problems.push(format!("{}: {error:#}", book.title));
+                    }
+                }
+                if let Some(row) = rows.last().filter(|r| r.id == choice.id) {
+                    choice.detail = row.detail();
+                }
+                preview.choices.push(choice);
+            }
+        }
+        self.book_sources.retain(|r| rows.contains(r));
+        self.send(Event::Bookmarks(Scope::Books, rows));
+        self.send(Event::Books(preview));
     }
 
     fn connect_music(&mut self) -> Result<()> {
@@ -383,9 +522,13 @@ impl Worker {
         };
         self.status("Reading the podcasts");
         let options = podcast_sync::Options::new(abs, self.config.sync.artwork);
-        let result = podcast_sync::check(client, ipod, &options).map(|prepared| prepared.preview);
+        let result = podcast_sync::check_overrides(client, ipod, &options, &self.episode_sources);
         match result {
-            Ok(preview) => self.send(Event::Podcasts(Some(preview))),
+            Ok(prepared) => {
+                self.send(Event::Bookmarks(Scope::Podcasts, prepared.bookmarks));
+                self.send(Event::Shows(prepared.choices));
+                self.send(Event::Podcasts(Some(prepared.preview)));
+            }
             Err(error) => {
                 self.reconnect = true;
                 self.send(Event::PodcastsFailed(format!("{error:#}")));
@@ -399,6 +542,9 @@ impl Worker {
         let mut targets = vec![(server.host.clone(), server.port)];
         if let Some(abs) = &self.config.audiobookshelf {
             targets.push(abs.target(&server));
+        }
+        if let Some(st) = &self.config.storyteller {
+            targets.push(st.target(&server));
         }
         let typed = self.ssh.value.is_some();
         if let Some(host) = &server.ssh_host {
@@ -432,6 +578,9 @@ impl Worker {
     }
 
     fn open_ipod(&mut self) -> Result<()> {
+        self.book_sources.clear();
+        self.episode_sources.clear();
+        self.book_changes.clear();
         self.ipod = None;
         self.device = None;
         let (device, mount) = (self.hooks.find_ipod)(&self.config)?;
@@ -461,6 +610,7 @@ impl Worker {
             model: ipod.model_name(),
             space: device::space(&self.mount()?)?,
             tracks: ipod.tracks(),
+            books: ipod.books(),
         });
         Ok(())
     }
@@ -490,20 +640,50 @@ impl Worker {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// Podcasts first: listening positions are the most valuable and the quickest.
+    /// Apply only the audiobook changes shown at preview. `apply` rechecks the
+    /// server position before writing, so listening during the preview is safe.
     fn sync(&mut self, scope: Scope) -> Result<()> {
         let ipod = self.ipod.is_some();
-        let podcasts = ipod && scope != Scope::Music && self.podcasts.is_some();
-        let music = ipod && scope != Scope::Podcasts && self.client.is_some() && self.server.is_some();
-        if !podcasts && !music {
+        let books = ipod && matches!(scope, Scope::Everything | Scope::Books) && !self.book_changes.is_empty();
+        let podcasts = ipod && matches!(scope, Scope::Everything | Scope::Podcasts) && self.podcasts.is_some();
+        let music = ipod && matches!(scope, Scope::Everything | Scope::Music) && self.client.is_some() && self.server.is_some();
+        if !podcasts && !music && !books {
             bail!("connect the iPod and the server first");
         }
         let mut outcome = Outcome::default();
         let mut usable = true;
-        if podcasts {
-            let result = self.sync_podcasts();
-            usable = self.after_podcasts(&result);
-            outcome.podcasts = Some(result.map_err(|error| format!("{error:#}")));
+        if books {
+            self.book_sources.clear();
+            for (book, plan) in std::mem::take(&mut self.book_changes) {
+                if self.cancelled() { break; }
+                self.status(format!("Syncing audiobook: {}", book.title));
+                let client = self.storyteller.as_ref().context("Storyteller disconnected")?;
+                let ipod = self.ipod.as_mut().context("no iPod is open")?;
+                let adding = plan.download_bytes(&book).is_some();
+                match client.apply_until(&book, ipod, plan, self.config.sync.artwork, &self.cancel) {
+                    Ok(false) => break,
+                    Ok(true) if adding => outcome.books.added += 1,
+                    Ok(true) => outcome.books.synced += 1,
+                    Err(error) => {
+                        outcome.books.error = Some(format!("{}: {error:#}", book.title));
+                        self.reopen_ipod();
+                        usable = self.ipod.is_some();
+                        break;
+                    }
+                }
+            }
+            outcome.books.cancelled = self.cancelled();
+        }
+        if podcasts && usable && !self.cancelled() {
+            // Reopening the device after an error invalidates all preview overrides.
+            if outcome.books.error.is_some() {
+                outcome.podcasts = Some(Err("Skipped after audiobook error. Review podcast bookmarks before syncing again.".into()));
+            } else {
+                let result = self.sync_podcasts();
+                self.episode_sources.clear();
+                usable = self.after_podcasts(&result);
+                outcome.podcasts = Some(result.map_err(|error| format!("{error:#}")));
+            }
         }
         if music && usable && !self.cancelled() {
             match self.sync_music() {
@@ -513,13 +693,14 @@ impl Worker {
                 }
                 Err(error) => {
                     self.reopen_ipod();
-                    if !podcasts {
+                    if !podcasts && !books {
                         return Err(error);
                     }
                     outcome.music = Some(Err(format!("{error:#}")));
                 }
             }
         }
+        self.check_books();
         if self.podcasts.is_none() {
             self.send(Event::SyncDone(outcome));
             self.send_ipod()?;
@@ -542,7 +723,7 @@ impl Worker {
         let ipod = self.ipod.as_mut().context("no iPod is open")?;
         let options = podcast_sync::Options::new(abs, self.config.sync.artwork);
         // Looked at again: listening may have gone on since the screen was drawn.
-        let prepared = podcast_sync::check(client, ipod, &options)?;
+        let prepared = podcast_sync::check_overrides(client, ipod, &options, &self.episode_sources)?;
         let events = self.events.clone();
         podcast_sync::run(&prepared, client, ipod, &self.cancel, &mut |progress| {
             let _ = events.send(Event::PodcastProgress(progress));
@@ -578,8 +759,34 @@ impl Worker {
         })
     }
 
+    fn select(&mut self, scope: Scope, choices: Vec<Choice>) -> Result<()> {
+        let ipod = self.ipod.as_ref().context("no iPod is open")?;
+        ipod.check_writable()?;
+        let path = ipod.podcast_state_path()?;
+        let mut saved = Selection::load(&path)?;
+        match scope {
+            Scope::Books => saved.books.extend(choices.into_iter().map(|c| (c.id, c.selected))),
+            Scope::Podcasts => saved.update_shows(choices),
+            _ => bail!("invalid selection"),
+        }
+        saved.save(&path)?;
+        if scope == Scope::Books { self.check_books(); } else { self.check_podcasts(); }
+        self.send(Event::SelectionSaved);
+        Ok(())
+    }
+
     fn remove(&mut self, ids: &[u64]) -> Result<()> {
         let ipod = self.ipod.as_mut().context("no iPod is open")?;
+        // A deliberately removed book must not be queued for download again.
+        let removed: Vec<_> = ipod.books().into_iter()
+            .filter(|t| ids.contains(&t.dbid)).filter_map(|t| t.marker).collect();
+        if !removed.is_empty() {
+            ipod.check_writable()?;
+            let path = ipod.podcast_state_path()?;
+            let mut saved = Selection::load(&path)?;
+            for marker in removed { saved.books.remove(&marker.item_id); }
+            saved.save(&path)?;
+        }
         let result = ids.iter().try_for_each(|id| ipod.remove(*id)).and_then(|()| ipod.save());
         if let Err(error) = result {
             self.reopen_ipod();
@@ -589,6 +796,7 @@ impl Worker {
         if self.podcasts.is_some() {
             self.send(Event::PodcastsChecking);
         }
+        self.check_books();
         self.send(Event::Removed(ids.len()));
         self.send_ipod()?;
         self.send_plan();

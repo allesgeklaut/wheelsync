@@ -303,6 +303,7 @@ impl Fake {
                 free: self.free,
             },
             tracks: self.ipod.clone(),
+            books: Vec::new(),
         });
         if self.connected {
             let (to_add, damaged, covers) = self.compare();
@@ -631,6 +632,8 @@ impl Fake {
                     }
                 }
                 Command::Sync(scope) => self.sync(scope, &cancel),
+                Command::Select { .. } => self.send(Event::SelectionSaved),
+                Command::Bookmark(..) => self.send(Event::BookmarkPreviewed),
                 Command::Remove(dbids) => {
                     Self::pause(1_200);
                     let before = self.ipod.len();

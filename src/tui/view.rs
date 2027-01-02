@@ -2,7 +2,7 @@
 use super::podcasts::{Link, PodLine};
 use super::state::{
     measure, Failure, Hit, Home, ListRow, Measure, Op, Prompt, Question, Server, State, Stop, View,
-    MUSIC_PART, NO_ROOM, PODCASTS_PART, STOPPED_EARLY,
+    BOOKS_PART, MUSIC_PART, NO_ROOM, PODCASTS_PART, STOPPED_EARLY,
 };
 use super::text::{self, bar, count, fit, pad, plural, size, songs, wrap};
 use crate::app::{Login, Scope};
@@ -183,6 +183,7 @@ fn explain(f: &Failure) -> (String, Option<&str>) {
         }
         PODCASTS_PART => return with("The podcasts were not synced. Press r to check again."),
         MUSIC_PART => return with("The music was not copied. Press r to check again."),
+        BOOKS_PART => return with("Audiobook sync stopped. Press r to check again."),
         "Sending positions stopped" => {
             return with("Audiobookshelf kept failing. The other positions wait for next time.")
         }
@@ -287,6 +288,8 @@ impl State {
             ..column
         };
         match self.view {
+            View::Books | View::Podcasts if self.picking() && !self.running(Op::Sync) => self.choice_list(f, body),
+            View::Books => self.syncing(f, body, now),
             View::Sync => self.sync_view(f, body, now),
             View::Podcasts => self.podcasts_view(f, body, now),
             View::Ipod => self.ipod_view(f, body, now),
@@ -324,6 +327,7 @@ impl State {
                 let name = match view {
                     View::Sync => "Sync",
                     View::Podcasts => "Podcasts",
+                    View::Books => "Books",
                     View::Ipod => "iPod",
                     View::Log => "History",
                 };
@@ -375,7 +379,7 @@ impl State {
             width: 10,
             ..area
         };
-        if !state.is_empty() {
+        if !state.is_empty() && x <= right.x {
             f.render_widget(Line::styled(state, dim()).right_aligned(), right);
         }
     }
@@ -453,8 +457,33 @@ impl State {
         }
         let idle = !self.busy();
         let mut keys = Vec::new();
+        if self.picking() && idle {
+            let picker = self.picker();
+            if self.view == View::Podcasts && self.choosing_positions {
+                return (vec![("b", "Cycle source", ch('b')), ("Enter", "Back", enter)], true);
+            }
+            if picker.rows.is_empty() {
+                keys.push(("r", "Check again", ch('r')));
+            } else {
+                keys.push(("Space", "Toggle", ch(' ')));
+                if self.view == View::Books && !picker.dirty() && !self.book_positions.is_empty() {
+                    keys.push(("b", "Source", ch('b')));
+                }
+                if picker.dirty() {
+                    keys.push(("Enter", "Save", enter));
+                    keys.push(("Esc", "Undo", esc));
+                } else if self.choosing_shows && self.view == View::Podcasts {
+                    keys.push(("Esc", "Back", esc));
+                } else if self.has_work(Scope::Books) {
+                    keys.push(("Enter", "Sync books", enter));
+                }
+                keys.push(("a", "All", ch('a')));
+                keys.push(("u", "None", ch('u')));
+            }
+            return (keys, !picker.dirty());
+        }
         match self.view {
-            View::Sync | View::Podcasts if self.running(Op::Sync) => {
+            View::Sync | View::Books | View::Podcasts if self.running(Op::Sync) => {
                 if !self.cancelling {
                     keys.push(("c", "Stop copying", ch('c')));
                 }
@@ -519,12 +548,19 @@ impl State {
                     }
                 }
             }
+            View::Books => {}
             View::Podcasts => {
                 let signed_in = self
                     .pod
                     .as_ref()
                     .is_some_and(|p| p.link == Link::SignedIn);
                 if idle {
+                    if !self.show_picker.rows.is_empty() {
+                        keys.push(("p", "Choose shows", ch('p')));
+                    }
+                    if !self.episode_picker.rows.is_empty() {
+                        keys.push(("b", "Bookmarks", ch('b')));
+                    }
                     if self.ipod.is_none() || !signed_in {
                         keys.push(("r", "Try again", ch('r')));
                     } else if self.has_work(Scope::Podcasts) {
@@ -544,6 +580,9 @@ impl State {
                 }
             }
             View::Ipod => {
+                if self.showing_books || !self.other_rows.is_empty() {
+                    keys.push(("b", if self.showing_books { "Songs" } else { "Books" }, ch('b')));
+                }
                 if self.ipod.is_some() && !self.rows.is_empty() {
                     let any = !self.filtered.is_empty();
                     if any {
@@ -553,7 +592,7 @@ impl State {
                         keys.push(("d", "Remove", ch('d')));
                     }
                     keys.push(("/", "Find", ch('/')));
-                    if self.plan.as_ref().is_some_and(|p| !p.only.is_empty()) {
+                    if !self.showing_books && self.plan.as_ref().is_some_and(|p| !p.only.is_empty()) {
                         keys.push(("o", "Not on server", ch('o')));
                     }
                     if !self.filter.is_empty() {
@@ -589,6 +628,7 @@ impl State {
     /// The number key of the iPod view, for buttons.
     fn ipod_key_label(&self) -> (&'static str, char) {
         match self.number(View::Ipod) {
+            '4' => ("4", '4'),
             '3' => ("3", '3'),
             _ => ("2", '2'),
         }
@@ -818,6 +858,26 @@ impl State {
         }
     }
 
+    fn book_status(&self, w: &mut Words) {
+        let Some(books) = &self.books else { return };
+        if let Some(first) = books.changes.first() {
+            w.say(format!("Audiobooks: {first}"), bold());
+            if books.changes.len() > 1 {
+                w.say(format!("{} more to sync. See History.", books.changes.len() - 1), dim());
+            }
+        } else if books.problems.is_empty() {
+            let status = if books.linked == 0 {
+                "Audiobooks: choose titles on the Books tab.".into()
+            } else {
+                format!("Audiobooks: {} up to date with Storyteller.", count(books.linked))
+            };
+            w.say(status, Style::new());
+        }
+        if let Some(problem) = books.problems.first() {
+            w.say(format!("▲ Audiobooks: {problem}"), self.bad());
+        }
+    }
+
     fn home_view(&mut self, f: &mut Frame, area: Rect, now: Instant) {
         let mut w = self.words(area);
         let home = self.home();
@@ -890,6 +950,11 @@ impl State {
                         _ => (false, true, "not available"),
                     };
                     step(&mut w, done, failed, "Podcasts", text.into());
+                }
+                if self.checking_books || self.books.is_some() {
+                    let failed = self.books.as_ref().is_some_and(|b| !b.problems.is_empty());
+                    let label = if self.checking_books { "checking" } else if failed { "see History" } else { "checked" };
+                    step(&mut w, !self.checking_books && !failed, failed, "Audiobooks", label.into());
                 }
                 if let Some(status) = &self.status {
                     w.gap();
@@ -992,13 +1057,14 @@ impl State {
                     .as_ref()
                     .map_or((0, 0), |p| (p.matched, p.only.len()));
                 let trouble = self.pod_trouble();
-                let headline = if trouble.is_some() {
+                let headline = if trouble.is_some() || self.books.as_ref().is_some_and(|b| !b.problems.is_empty()) {
                     "Your music is up to date."
                 } else {
                     "Your iPod is up to date."
                 };
                 w.say(headline, self.good());
                 w.gap();
+                self.book_status(&mut w);
                 w.say(
                     match matched {
                         0 => "There are no songs on your server yet.".into(),
@@ -1111,6 +1177,7 @@ impl State {
             .map_or((0, 0, 0), |p| (p.count, p.damaged, p.missing_covers));
         let new = to_copy.saturating_sub(damaged);
         let episodes = pods.map_or(0, |p| p.episodes);
+        let downloads = self.books.as_ref().map_or(0, |b| b.downloads);
         let bytes = self.bytes_for(Scope::Everything);
         let speed = self.last_speed.unwrap_or(GUESSED_SPEED);
         let time = text::estimate(self.time_for(Scope::Everything, speed));
@@ -1125,15 +1192,20 @@ impl State {
         if episodes > 0 {
             parts.push(plural(episodes, "episode"));
         }
+        if downloads > 0 {
+            parts.push(plural(downloads, "audiobook"));
+        }
         let (headline, screen) = if !parts.is_empty() {
-            let total = episodes + if new > 0 { to_copy } else { damaged };
-            let what = if new == 0 && episodes == 0 {
+            let total = downloads + episodes + if new > 0 { to_copy } else { damaged };
+            let what = if new == 0 && episodes == 0 && downloads == 0 {
                 "to be replaced"
             } else {
                 "to copy"
             };
             let music = if to_copy > 0 {
                 format!("♫ {}", count(to_copy))
+            } else if downloads > 0 {
+                plural(downloads, "book")
             } else {
                 format!("((o)) {}", count(episodes))
             };
@@ -1153,14 +1225,15 @@ impl State {
                 screen_text(&format!("♫ {}", count(covers)), "covers", "ready"),
             )
         } else {
-            let positions = pods.map_or(0, |p| p.to_server + p.to_ipod);
+            let books = self.book_changes(Scope::Everything);
+            let positions = pods.map_or(0, |p| p.to_server + p.to_ipod) + books;
             let headline = if positions > 0 {
                 "Your listening positions are ready to sync".to_string()
             } else {
                 let n = pods.map_or(0, |p| p.removals());
                 format!("{} {} ready to leave your iPod", plural(n, "episode"), are(n))
             };
-            (headline, screen_text("((o))", "podcasts", "ready"))
+            (headline, screen_text("((o))", if books > 0 { "positions" } else { "podcasts" }, "ready"))
         };
         w.say(headline, bold());
         w.gap();
@@ -1174,6 +1247,7 @@ impl State {
             let their = if covers == 1 { "its" } else { "their" };
             w.fact(format!("{} will get {their} cover back", songs(covers)));
         }
+        self.book_status(w);
         self.say_podcast_changes(w);
         if let (true, Some(ipod)) = (self.short_of_space(Scope::Everything), &self.ipod) {
             w.say(
@@ -1188,6 +1262,9 @@ impl State {
         // One side out of order holds nothing up, but should be said.
         if self.music_plan().is_none() {
             match self.server {
+                _ if self.book_changes(Scope::Everything) > 0 => w.say(
+                    "▲ Music is unavailable. Press r to try again.", self.bad()
+                ),
                 Server::Failed if self.server_problem.is_some() => w.say(
                     "▲ Your music server can't be reached, so only podcasts are synced. \
                      Press r to try again.",
@@ -1356,7 +1433,10 @@ impl State {
             screen_text(title, &bar(ratio, 9), &format!("{percent}%"))
         } else {
             w.say("Starting…", bold());
-            if self.pods_for(self.scope).is_some() {
+            if self.book_changes(self.scope) > 0 {
+                w.say(self.status.as_deref().filter(|s| s.starts_with("Syncing audiobook:"))
+                    .unwrap_or("Syncing audiobooks with Storyteller."), dim());
+            } else if self.pods_for(self.scope).is_some() {
                 w.say("Podcasts come first.", dim());
             }
             screen_text(spin, "starting", "")
@@ -1527,8 +1607,12 @@ impl State {
                 &format!("{} missed", count(missed_songs + missed_episodes)),
                 "",
             )
+        } else if !report.podcasts.unsaved_positions.is_empty() {
+            w.say("Done with a bookmark warning. See History.", self.bad());
+            screen_text("⚠", "check", "History")
         } else {
             let what = match (report.had_music, report.had_podcasts) {
+                _ if report.books_synced + report.books_added > 0 => "iPod",
                 (false, true) => "podcasts",
                 (true, true) if report.podcasts.added > 0 => "music and podcasts",
                 _ => "music",
@@ -1543,7 +1627,16 @@ impl State {
             screen_text("✓", "all done", "♪")
         };
         let mut counts = Vec::new();
+        if report.books_added > 0 {
+            counts.push(format!("{} added", plural(report.books_added, "audiobook")));
+        }
+        if report.books_synced > 0 {
+            counts.push(format!("{} synced", plural(report.books_synced, "audiobook position")));
+        }
         let p = &report.podcasts;
+        if !p.unsaved_positions.is_empty() {
+            counts.push(format!("⚠ {} removed with unconfirmed progress (see History)", plural(p.unsaved_positions.len(), "episode")));
+        }
         if p.updated_on_server > 0 {
             counts.push(format!(
                 "{} sent to Audiobookshelf",
@@ -1671,6 +1764,60 @@ impl State {
         let area = self.panel(f, up_to(rest, lines.len() + 2), "What did not work");
         for (y, line) in lines.into_iter().enumerate() {
             put(f, area, y, line);
+        }
+    }
+
+    fn choice_list(&mut self, f: &mut Frame, area: Rect) {
+        let books = self.view == View::Books;
+        let positions = !books && self.choosing_positions;
+        let heading = if books { "Books · Storyteller" } else if positions {
+            "Episode bookmarks · Audiobookshelf"
+        } else { "Choose shows · Audiobookshelf" };
+        let area = self.panel(f, area, heading);
+        let picker = self.picker();
+        if picker.rows.is_empty() {
+            let message = if self.ipod.is_none() {
+                "Connect your iPod and press r."
+            } else if self.busy() {
+                "Reading library…"
+            } else {
+                self.books.as_ref().and_then(|b| b.problems.first()).map(String::as_str)
+                    .unwrap_or("No audiobooks found.")
+            };
+            for (i, line) in wrap(message, area.width as usize).into_iter().enumerate() {
+                put(f, area, i, line);
+            }
+            return;
+        }
+        let checked = picker.rows.iter().filter(|c| c.selected).count();
+        let status = if self.running(Op::Select) { "Updating preview…" }
+            else if !books { "Unchecked shows leave on next sync" }
+            else if picker.dirty() { "Enter saves · Esc discards" }
+            else { "Unchecked items stay on the iPod" };
+        let summary = if positions {
+            "Next sync only · ↑ to server · ↓ to iPod · ⚠ both changed".to_string()
+        } else { format!("{checked} of {} selected  ·  {status}", picker.rows.len()) };
+        put(f, area, 0, Line::styled(summary, bold()));
+        if books && !self.book_positions.is_empty() {
+            put(f, area, 1, Line::raw("Next sync only · ↑ to server · ↓ to iPod · ⚠ both changed"));
+        }
+        let list = below(area, 2);
+        let picker = self.picker_mut();
+        picker.scroll.follow(picker.rows.len(), list.height as usize);
+        let offset = picker.scroll.offset;
+        let width = list.width as usize;
+        for (y, i) in (offset..self.picker().rows.len()).take(list.height as usize).enumerate() {
+            let picker = self.picker();
+            let row = &picker.rows[i];
+            let current = picker.scroll.selected == i;
+            let detail = fit(&row.detail, width.saturating_sub(16).min(52));
+            let title = pad(&row.title, width.saturating_sub(8 + text::width(&detail)));
+            let mark = if current { "›" } else { " " };
+            let label = if positions { format!("{mark} {title}  {detail}") } else {
+                format!("{mark} [{}] {title}  {detail}", if row.selected { "x" } else { " " })
+            };
+            put(f, list, y, Line::styled(label, if current { selected() } else { Style::new() }));
+            self.hits.push((Rect { y: list.y + y as u16, height: 1, ..list }, Hit::Line(i)));
         }
     }
 
@@ -1908,7 +2055,8 @@ impl State {
             self.hero(f, area, w, screen, now);
             return;
         };
-        let title = format!("Songs on {} ({})", ipod.name, ipod.model);
+        let kind = if self.showing_books { "Audiobooks" } else { "Songs" };
+        let title = format!("{kind} on {} ({})", ipod.name, ipod.model);
         let free = format!("{} free", size(ipod.space.free));
         let area = self.panel(f, area, &title);
         let width = area.width as usize;
@@ -1920,7 +2068,7 @@ impl State {
         let shown = format!(
             "{} of {}{marked}",
             count(self.filtered.len()),
-            songs(self.rows.len())
+            if self.showing_books { plural(self.rows.len(), "audiobook") } else { songs(self.rows.len()) }
         );
         put(
             f,
@@ -1957,13 +2105,19 @@ impl State {
             let album = free * 3 / 10;
             (artist, album, free - artist - album)
         };
-        let (artist, album, title) = columns(width.saturating_sub(2));
+        let (artist, album, title) = if self.showing_books {
+            (0, 0, width.saturating_sub(27 + if noted { 10 } else { 0 }))
+        } else {
+            columns(width.saturating_sub(2))
+        };
         let note_head = if noted { " Note     " } else { "" };
         if self.filtered.is_empty() {
-            let text = if self.rows.is_empty() {
+            let text = if self.rows.is_empty() && self.showing_books {
+                "No audiobooks on this iPod. Press b for songs.".into()
+            } else if self.rows.is_empty() {
                 "No songs on this iPod yet. Press 1 to copy music onto it.".into()
             } else {
-                format!("Nothing matches \"{}\". Esc shows all songs.", self.filter)
+                format!("Nothing matches \"{}\". Esc shows all {}.", self.filter, kind.to_lowercase())
             };
             for (i, line) in wrap(&text, width).into_iter().enumerate() {
                 put(f, area, top + 1 + i, line);
@@ -1975,12 +2129,14 @@ impl State {
             area,
             top,
             Line::styled(
-                format!(
+                if self.showing_books {
+                    format!("      {} {:>10}{note_head} Bookmark", pad("Title", title), "Size")
+                } else { format!(
                     "      {} {} {}{note_head}    Time",
                     pad("Artist", artist),
                     pad("Album", album),
                     pad("Title", title)
-                ),
+                ) },
                 Style::new().add_modifier(Modifier::UNDERLINED),
             ),
         );
@@ -2000,24 +2156,30 @@ impl State {
             } else {
                 ("", Style::new())
             };
-            let main = format!(
-                "{} {} {} {} {}",
+            let prefix = format!(
+                "{} {}",
                 if current { "›" } else { " " },
                 if self.marks.contains(&row.dbid) {
                     "[x]"
                 } else {
                     "[ ]"
                 },
-                pad(&row.artist, artist),
-                pad(&row.album, album),
-                pad(&row.title, title),
             );
+            let main = if let Some(bytes) = row.book_size {
+                format!("{prefix} {} {:>10}", pad(&row.title, title), size(bytes))
+            } else {
+                format!("{prefix} {} {} {}", pad(&row.artist, artist), pad(&row.album, album), pad(&row.title, title))
+            };
             let note = if noted {
                 format!(" {}", pad(note, 9))
             } else {
                 String::new()
             };
-            let time = format!(" {:>7}", text::length(row.duration_ms));
+            let time = if self.showing_books {
+                format!(" {:>8}", text::length(row.duration_ms))
+            } else {
+                format!(" {:>7}", text::length(row.duration_ms))
+            };
             let line = if current {
                 Line::styled(format!("{main}{note}{time}"), selected())
             } else {
@@ -2124,10 +2286,19 @@ impl State {
                 } else {
                     String::new()
                 };
-                format!(
+                if self.showing_books {
+                    let what = if dbids.len() == 1 {
+                        self.rows.iter().find(|r| r.dbid == dbids[0])
+                            .map(|r| format!("“{}”", fit(&r.title, 40)))
+                            .unwrap_or_else(|| "1 audiobook".into())
+                    } else {
+                        plural(dbids.len(), "audiobook")
+                    };
+                    format!("Remove {what} from the iPod{hidden}? Local files and bookmarks will be lost. Storyteller stays unchanged.")
+                } else { format!(
                     "Remove {} from the iPod{hidden}? This cannot be undone.",
                     songs(dbids.len())
-                )
+                ) }
             }
             Question::RemoveOthers(dbids) => format!(
                 "Remove {} that {} not from Audiobookshelf? This cannot be undone.",
@@ -2279,30 +2450,36 @@ impl State {
             ("  c, Esc", "stop (what was copied stays)"),
             ("  ↓ ↑, Enter", "look through new songs, open an album"),
         ];
-        if self.pod.is_some() {
+        if self.books_configured {
+            if self.pod.is_some() {
+                lines.push(("  Podcasts: p", "choose shows"));
+            }
+            lines.push(("  Books", "Space selects, Enter saves or syncs"));
+            lines.push(("Tidy up the iPod", ""));
+        } else if self.pod.is_some() {
             lines.extend([
                 ("Podcasts only (screen 2)", ""),
-                ("  Enter, s", "sync just the podcasts   d  remove others"),
+                ("  Enter, s", "sync just the podcasts   p  choose shows"),
                 ("Tidy up the iPod (screen 3)", ""),
             ]);
         } else {
             lines.push(("Tidy up the iPod (screen 2)", ""));
         }
         lines.extend([
-            ("  /", "find songs"),
+            ("  b, /", "switch books and songs; find"),
             ("  Space, a, u", "mark one, all shown, none"),
             ("  o, d", "mark those not on the server; remove"),
             ("Anywhere", ""),
         ]);
         if self.pod.is_some() {
             lines.extend([
-                ("  1-4, Tab", "screens        r  check again"),
+                (if self.books_configured { "  1-5, Tab" } else { "  1-4, Tab" }, "screens        r  check again"),
                 ("  e", "eject          q  quit (Ctrl+C)"),
                 ("Copying never removes songs. Finished episodes leave.", ""),
             ]);
         } else {
             lines.extend([
-                ("  1 2 3, Tab", "screens        r  check again"),
+                (if self.books_configured { "  1-4, Tab" } else { "  1 2 3, Tab" }, "screens        r  check again"),
                 ("  e", "eject          q  quit (Ctrl+C)"),
                 ("Copying never removes songs; damaged ones are renewed.", ""),
                 ("Podcasts? Add [audiobookshelf] to the config file.", ""),

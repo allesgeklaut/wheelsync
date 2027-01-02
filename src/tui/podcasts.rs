@@ -110,6 +110,7 @@ impl PodPlan {
         }
         for removal in &preview.to_remove {
             let why = match removal.why {
+                Why::Deselected => "show deselected",
                 Why::Finished => {
                     plan.finished += 1;
                     "finished"

@@ -48,7 +48,194 @@ pub(super) fn ipod_event(tracks: Vec<IpodTrack>) -> Event {
             free: 20_000_000_000,
         },
         tracks,
+        books: Vec::new(),
     }
+}
+
+#[test]
+fn bookmark_keys_preview_sources_without_syncing() {
+    use crate::selection::{Bookmark, Choice, Source};
+    let (mut s, _) = ready(1, 2);
+    let mut row = Bookmark {
+        id: "1".into(), title: "Winter Road".into(), local: 61000, remote: Some(95000),
+        timestamp: 1, conflict: true, source: Source::Auto, auto: "Choose",
+    };
+    s.handle_event(Event::PodcastsConfigured);
+    s.handle_event(Event::Podcasts(Some(Default::default())));
+    s.handle_event(Event::Bookmarks(Scope::Books, vec![row.clone()]));
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        choices: vec![Choice { id: row.id.clone(), title: row.title.clone(), selected: true, detail: row.detail() }],
+        ..Default::default()
+    }));
+    press(&mut s, KeyCode::Char('3'));
+    let view = screen(&mut s, 80, 24);
+    assert!(view.contains("Choose") && view.contains("0:01:35"), "{view}");
+    assert!(matches!(&press(&mut s, KeyCode::Char('b'))[..],
+        [Command::Bookmark(Scope::Books, b)] if b.source == Source::Ipod));
+    s.handle_event(Event::BookmarkPreviewed);
+    row.cycle();
+    s.handle_event(Event::Bookmarks(Scope::Podcasts, vec![row]));
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('b'));
+    assert!(screen(&mut s, 80, 24).contains("Episode bookmarks"));
+    assert!(matches!(&press(&mut s, KeyCode::Char('b'))[..],
+        [Command::Bookmark(Scope::Podcasts, b)] if b.source == Source::Server));
+    s.handle_event(Event::BookmarkPreviewed);
+    press(&mut s, KeyCode::Esc);
+    assert!(!s.picking());
+}
+
+#[test]
+fn saving_another_show_does_not_authorize_removing_a_returning_show() {
+    let (mut s, _) = ready(1, 2);
+    let show = |id: &str, selected| crate::selection::Choice {
+        id: id.into(), title: id.into(), selected, detail: String::new(),
+    };
+    s.handle_event(Event::PodcastsConfigured);
+    s.handle_event(Event::Podcasts(Some(Default::default())));
+    s.handle_event(Event::Shows(vec![show("A", true), show("B", false), show("C", true)]));
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('p'));
+    press(&mut s, KeyCode::Char(' '));
+    let mut saved = crate::selection::Selection::default();
+    let Some(Command::Select { choices, .. }) = press(&mut s, KeyCode::Enter).pop()
+        else { panic!("expected a selection save") };
+    saved.update_shows(choices);
+    assert_eq!(saved.deselected, ["A".to_string()].into());
+    assert_eq!(saved.podcasts.unwrap(), ["C".to_string()].into());
+}
+
+#[test]
+fn book_and_show_pickers_save_without_starting_a_sync() {
+    let (mut s, _) = ready(1, 2);
+    let choice = crate::selection::Choice {
+        id: "one".into(), title: "Winter Road".into(), selected: false, detail: "10 MB".into(),
+    };
+    s.handle_event(Event::PodcastsConfigured);
+    s.handle_event(Event::Podcasts(Some(Default::default())));
+    s.handle_event(Event::Shows(vec![choice.clone()]));
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        choices: vec![choice.clone()], ..Default::default()
+    }));
+    press(&mut s, KeyCode::Char('3'));
+    for (w, h) in SIZES {
+        let view = screen(&mut s, w, h);
+        assert!(view.contains("3 Books") && view.contains("[ ] Winter Road"), "{view}");
+    }
+    press(&mut s, KeyCode::Char(' '));
+    press(&mut s, KeyCode::Esc);
+    assert!(!s.book_picker.rows[0].selected);
+    press(&mut s, KeyCode::Char(' '));
+    assert!(matches!(&press(&mut s, KeyCode::Enter)[..],
+        [Command::Select{scope:Scope::Books,choices}] if choices[0].selected));
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        choices: vec![crate::selection::Choice { selected:true, ..choice }],
+        changes: vec!["Winter Road: copy".into()], downloads:1, bytes:10_000_000,
+        ..Default::default()
+    }));
+    s.handle_event(Event::SelectionSaved);
+    assert_eq!(s.bytes_for(Scope::Books), 10_000_000);
+    assert!(s.songs_for(Scope::Books).is_none());
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('p'));
+    assert!(screen(&mut s, 80, 24).contains("Choose shows"));
+    press(&mut s, KeyCode::Char('a'));
+    assert!(matches!(&press(&mut s, KeyCode::Enter)[..],
+        [Command::Select{scope:Scope::Podcasts,choices}] if choices[0].selected));
+    s.handle_event(Event::SelectionSaved);
+    assert!(!s.choosing_shows);
+    press(&mut s, KeyCode::Char('3'));
+    assert!(matches!(press(&mut s, KeyCode::Enter)[..], [Command::Sync(Scope::Books)]));
+}
+
+#[test]
+fn storyteller_failure_does_not_block_music_or_claim_everything_is_current() {
+    let (mut s, _) = ready(1, 0);
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        problems: vec!["both bookmarks changed".into()],
+        ..Default::default()
+    }));
+    let view = screen(&mut s, 100, 26);
+    assert!(view.contains("both bookmarks changed") && !view.contains("Your iPod is up to date"));
+    s.handle_event(plan(1, vec![]));
+    assert_eq!(s.home(), Home::Ready);
+    assert!(screen(&mut s, 100, 26).contains("both bookmarks changed"));
+    assert!(matches!(press(&mut s, KeyCode::Enter)[..], [Command::Sync(Scope::Everything)]));
+}
+
+#[test]
+fn book_only_cancellation_is_reported() {
+    let (mut s, _) = ready(1, 0);
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        changes: vec!["Winter Road".into()], ..Default::default()
+    }));
+    press(&mut s, KeyCode::Enter);
+    s.handle_event(Event::SyncDone(Outcome {
+        books: crate::app::BookReport { cancelled: true, ..Default::default() },
+        ..Default::default()
+    }));
+    assert!(s.summary.as_ref().unwrap().cancelled);
+}
+
+#[test]
+fn audiobook_positions_appear_on_sync_and_can_be_the_only_work() {
+    let (mut s, _) = ready(1, 0);
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        linked: 1,
+        ..Default::default()
+    }));
+    assert!(screen(&mut s, 100, 26).contains("Audiobooks: 1 up to date"));
+    s.handle_event(Event::Books(crate::app::BookPreview {
+        linked: 1,
+        changes: vec!["Winter Road: iPod → Storyteller 10:58:45".into()],
+        problems: vec![],
+        ..Default::default()
+    }));
+    assert_eq!(s.home(), Home::Ready);
+    assert!(!s.has_work(Scope::Podcasts));
+    assert!(!s.has_work(Scope::Music));
+    let view = screen(&mut s, 120, 35);
+    assert!(view.contains("iPod → Storyteller 10:58:45"), "{view}");
+    assert!(matches!(press(&mut s, KeyCode::Enter)[..], [Command::Sync(Scope::Everything)]));
+    s.handle_event(Event::Books(crate::app::BookPreview::default()));
+    s.handle_event(Event::SyncDone(Outcome {
+        books: crate::app::BookReport { synced: 1, ..Default::default() },
+        ..Default::default()
+    }));
+    assert!(screen(&mut s, 100, 26).contains("1 audiobook position synced"));
+}
+
+#[test]
+fn audiobook_removal_is_separate_from_song_marks_and_requires_confirmation() {
+    let (mut s, _) = ready(1, 0);
+    let mut event = ipod_event(vec![ipod_track(0)]);
+    if let Event::Ipod { books, .. } = &mut event {
+        books.push(crate::ipod::EpisodeTrack {
+            dbid: 42, title: "Winter Road".into(), bookmark_ms: 39_525_424,
+            size_bytes: 500_000_000, ..Default::default()
+        });
+    }
+    s.handle_event(event);
+    press(&mut s, KeyCode::Char('2'));
+    press(&mut s, KeyCode::Char('a'));
+    assert!(s.marks.contains(&0));
+    assert!(screen(&mut s, 100, 24).contains("Books"));
+    press(&mut s, KeyCode::Char('b'));
+    assert!(s.marks.is_empty());
+    let view = screen(&mut s, 80, 24);
+    for label in ["Audiobooks on", "Winter Road", "10:58:45", "Songs"] {
+        assert!(view.contains(label), "{view}");
+    }
+    press(&mut s, KeyCode::Char('d'));
+    assert!(screen(&mut s, 100, 24).contains("Remove “Winter Road”"));
+    assert!(press(&mut s, KeyCode::Enter).is_empty());
+    press(&mut s, KeyCode::Char('d'));
+    assert!(matches!(&press(&mut s, KeyCode::Char('y'))[..], [Command::Remove(ids)] if ids == &[42]));
+    s.handle_event(Event::Removed(1));
+    s.handle_event(ipod_event(vec![ipod_track(0)]));
+    assert!(screen(&mut s, 80, 24).contains("No audiobooks"));
+    press(&mut s, KeyCode::Char('b'));
+    assert_eq!(s.rows[0].dbid, 0);
 }
 
 pub(super) fn plan(new: u64, only: Vec<IpodTrack>) -> Event {
@@ -63,6 +250,7 @@ pub(super) fn plan(new: u64, only: Vec<IpodTrack>) -> Event {
 
 pub(super) fn music_done(report: Report) -> Event {
     Event::SyncDone(Outcome {
+        books: Default::default(),
         podcasts: None,
         music: Some(Ok(report)),
     })
@@ -1335,6 +1523,7 @@ fn hostile_text_is_stripped() {
         model: evil.into(),
         space: Space::default(),
         tracks: vec![track],
+        books: Vec::new(),
     });
     s.handle_event(Event::Connected { server_tracks: 1 });
     let song = ServerTrack {

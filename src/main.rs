@@ -63,6 +63,20 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Check Storyteller credentials without accessing the iPod
+    StorytellerLogin,
+    /// Sync a single-file Storyteller audiobook and its listening position
+    Books {
+        /// Exact title (omit to list available books)
+        #[arg(long)]
+        title: Option<String>,
+        /// Preview the transfer or bookmark change without writing it
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply the change without asking for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
     /// Unmount the iPod so it can be unplugged
     Eject,
     /// Delete this server's passwords from the system keyring
@@ -163,6 +177,41 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Cmd::Podcasts { dry_run, limit, yes }) => {
             run_podcasts(&config, &path, cli.remember, dry_run, limit, yes)
         }
+        Some(command @ (Cmd::StorytellerLogin | Cmd::Books { .. })) => {
+            let st = config.storyteller.as_ref().context("add [storyteller] with port and username to your config")?;
+            let targets = [st.target(&config.server)];
+            let routes = open_route(&config.server, cli.remember, |auth| {
+                tunnel::open_many(&config.server, &targets, auth)
+            })?;
+            let base = routes.base_urls().first().context("no route to Storyteller")?;
+            let token = log_in_storyteller(&config.server, st, base, cli.remember)?;
+            if let Cmd::Books { title, dry_run, yes } = command {
+                let client = wheelsync::storyteller::Client::new(base, token, &st.username);
+                let books = client.books()?;
+                let Some(title) = title else {
+                    for book in books {
+                        println!("{}", clean(&book.title));
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                };
+                let mut matches = books.iter().filter(|b| b.title.eq_ignore_ascii_case(&title));
+                let book = matches.next().context("no such Storyteller audiobook")?;
+                if matches.next().is_some() {
+                    bail!("more than one audiobook has that title");
+                }
+                let (_, mount) = app::find_ipod(&config)?;
+                let mut ipod = Ipod::open(&mount, config.ipod.model.as_deref())?;
+                let plan = client.plan(book, &ipod)?;
+                println!("{}: {}", clean(&book.title), plan.description());
+                if !dry_run && plan.changed() && (yes || confirm("Go ahead?")?) {
+                    client.apply(book, &mut ipod, plan, config.sync.artwork)?;
+                    println!("Saved.");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("Storyteller login successful.");
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Cmd::Eject) => {
             let devices = device::list()?;
             let [device] = devices.as_slice() else {
@@ -173,6 +222,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Cmd::ForgetPasswords) => {
+            if let Some(st) = &config.storyteller {
+                secrets::forget_storyteller(&config.server, st)?;
+            }
             secrets::forget(Secret::Navidrome, &config.server)?;
             secrets::forget(Secret::Ssh, &config.server)?;
             if let Some(abs) = &config.audiobookshelf {
@@ -322,6 +374,24 @@ fn open_route<T>(
     Ok(route)
 }
 
+fn log_in_storyteller(server: &Server, st: &config::Storyteller, base: &str, remember: bool) -> Result<String> {
+    let login = |password: &str| wheelsync::storyteller::login(base, &st.username, password);
+    if let Some(password) = secrets::load_storyteller(server, st)? {
+        if let Some(token) = login(&password)? {
+            return Ok(token);
+        }
+        eprintln!("The stored Storyteller password was refused.");
+    }
+    let prompt = format!("Storyteller password for {}: ", clean(&st.username));
+    let password = rpassword::prompt_password(prompt).context("could not read Storyteller password")?;
+    let token = login(&password)?.context("Storyteller refused the username or password")?;
+    if remember {
+        secrets::store_storyteller(server, st, &password)?;
+        println!("Storyteller password stored in the system keyring.");
+    }
+    Ok(token)
+}
+
 /// Attempts at typing the Audiobookshelf password or API key.
 const ATTEMPTS: u32 = 3;
 
@@ -445,6 +515,9 @@ fn run_podcasts(
     }
     if !preview.is_empty() || !report.failed.is_empty() {
         println!("{}", podcast_outcome(&report));
+        for episode in &report.unsaved_positions {
+            println!("Warning: removed without confirming listening progress: {}", clean(episode));
+        }
         for (episode, error) in &report.failed {
             println!("! {}: {}", clean(episode), clean(error));
         }
@@ -484,6 +557,7 @@ fn preview_lines(preview: &Preview) -> Vec<String> {
     }
     for r in &preview.to_remove {
         let why = match r.why {
+            Why::Deselected => "show deselected",
             Why::Finished => "finished",
             Why::Gone => "no longer on the server",
             Why::Superseded => "not begun, and there are newer ones",

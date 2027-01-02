@@ -106,16 +106,16 @@ void ws_tracks_free(ws_track *tracks);
  * extension. On success *dest is the new file. A bad artwork file is ignored. */
 int32_t ws_add(ws_ipod *h, const ws_new_track *t, const char *source, const char *suffix_name,
                const char *artwork, uint64_t *dbid, char **dest, char **err);
-/* Like ws_add, for a podcast episode: it goes into the master playlist and into the
+/* Spoken audio goes in the master playlist. Only podcasts also go into the
  * Podcasts playlist, which is created if there is none. */
-int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, const char *source,
+int32_t ws_add_episode(ws_ipod *h, const ws_new_episode *e, int32_t book, const char *source,
                        const char *suffix_name, const char *artwork, uint64_t *dbid, char **dest,
                        char **err);
-/* Every podcast episode, whoever put it there. Free with ws_episodes_free; strings
+/* All episodes, or all audiobooks if books is set. Free with ws_episodes_free; strings
  * are borrowed from h. */
-ws_episode *ws_episodes(const ws_ipod *h, int32_t check_files, size_t *count);
+ws_episode *ws_episodes(const ws_ipod *h, int32_t check_files, int32_t books, size_t *count);
 void ws_episodes_free(ws_episode *episodes);
-/* Set the resume position and the podcast RSS URL. */
+/* Set the resume position and the sync marker (podcast RSS or book grouping). */
 int32_t ws_set_bookmark(ws_ipod *h, uint64_t dbid, uint32_t bookmark_ms, const char *marker_rss,
                         char **err);
 /* Put the image on a track, changing nothing else about it. 1: done; 0: the image
