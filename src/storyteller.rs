@@ -2,6 +2,7 @@
 //! corresponding device bookmark in the same iTunesDB write as the track.
 //! Read-aloud positions are sentence references, not elapsed percentages.
 use crate::ipod::{EpisodeTrack, Ipod, Marker, NewEpisode};
+use crate::sync::{cache_dir, WorkDir};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -234,24 +235,7 @@ impl Client {
     }
 
     pub fn books(&self) -> Result<Vec<Book>> {
-        let list = self.json("")?;
-        list.as_array()
-            .context("unexpected Storyteller book list")?
-            .iter()
-            .filter(|b| b["audiobook"].is_object() && b["audiobook"]["missing"] != true)
-            .map(|b| {
-                let book: Book = serde_json::from_value(b.clone())?;
-                ensure!(
-                    !book.uuid.is_empty()
-                        && book
-                            .uuid
-                            .bytes()
-                            .all(|c| c.is_ascii_hexdigit() || c == b'-'),
-                    "invalid book id"
-                );
-                Ok(book)
-            })
-            .collect()
+        parse_books(&self.json("")?)
     }
 
     fn position(&self, book: &Book) -> Result<Position> {
@@ -496,8 +480,9 @@ impl Client {
                     ipod.has_room_for(audio.file_size)?,
                     "insufficient iPod space"
                 );
-                let dir = tempfile::tempdir()?;
-                let input = dir.path().join("book.m4b");
+                let work = WorkDir::create(&cache_dir()?)?;
+                let dir = work.0.as_path();
+                let input = dir.join("book.m4b");
                 let response = self.get(&format!("/{}/files?format=audiobook", book.uuid));
                 if cancelled() { return Ok(false); }
                 let mut response = response?;
@@ -516,7 +501,7 @@ impl Client {
                     bytes == audio.file_size,
                     "incomplete or multi-file audiobook download"
                 );
-                let prepared = crate::transcode::prepare_spoken(&input, dir.path(), cancel);
+                let prepared = crate::transcode::prepare_spoken(&input, dir, cancel);
                 if cancelled() { return Ok(false); }
                 let (file, info) = prepared?;
                 ensure!(
@@ -524,7 +509,7 @@ impl Client {
                     "download duration differs from Storyteller"
                 );
                 let cover = if artwork {
-                    self.cover(book, dir.path()).ok()
+                    self.cover(book, dir).ok()
                 } else {
                     None
                 };
@@ -586,7 +571,7 @@ impl Client {
                 );
                 let saved = self.position(book)?;
                 ensure!(
-                    saved.timestamp == timestamp && saved.locator == locator,
+                    saved.timestamp == timestamp && same_place(&saved.locator, &locator),
                     "could not confirm saved position"
                 );
                 ipod.set_book_position(dbid, bookmark, timestamp)?;
@@ -606,6 +591,33 @@ impl Client {
         )?;
         Ok(file)
     }
+}
+
+/// Skips books with incomplete details, unless that leaves none at all.
+fn parse_books(list: &Value) -> Result<Vec<Book>> {
+    let (books, bad): (Vec<_>, Vec<_>) = list
+        .as_array()
+        .context("unexpected Storyteller book list")?
+        .iter()
+        .filter(|b| b["audiobook"].is_object() && b["audiobook"]["missing"] != true)
+        .map(|b| {
+            let book = Book::deserialize(b)?;
+            ensure!(
+                !book.uuid.is_empty() && book.uuid.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'),
+                "invalid book id"
+            );
+            Ok(book)
+        })
+        .partition(|book| book.is_ok());
+    match bad.into_iter().next() {
+        Some(Err(error)) if books.is_empty() => Err(error).context("cannot read Storyteller audiobooks"),
+        _ => books.into_iter().collect(),
+    }
+}
+
+/// Leaves out the calculated progress: its decimals can change slightly in JSON.
+fn same_place(a: &Value, b: &Value) -> bool {
+    a["href"] == b["href"] && a["locations"]["fragments"] == b["locations"]["fragments"]
 }
 
 fn check_new_title(tracks: &[EpisodeTrack], title: &str) -> Result<()> {
@@ -729,6 +741,17 @@ mod tests {
     }
 
     #[test]
+    fn a_book_with_missing_details_does_not_hide_the_others() {
+        let good = json!({"title":"Good","uuid":"abc","audiobook":{"uuid":"a","duration":1.0,"fileSize":1}});
+        let bad = json!({"title":"Bad","uuid":"def","audiobook":{"uuid":"b","duration":null,"fileSize":1}});
+        let books = parse_books(&json!([bad, good])).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "Good");
+        assert!(parse_books(&json!([bad])).is_err());
+        assert!(parse_books(&json!([])).unwrap().is_empty());
+    }
+
+    #[test]
     fn aligned_book_round_trip() -> Result<()> {
         aligned_round_trip(false)?;
         aligned_round_trip(true)
@@ -805,6 +828,8 @@ mod tests {
                     reader.read_exact(&mut buf).unwrap();
                     position = serde_json::from_slice(&buf).unwrap();
                     assert_eq!(position["locator"]["locations"]["fragments"][0], "new");
+                    // A server may write decimals differently, such as 0 for 0.0.
+                    position["locator"]["locations"]["progression"] = json!(0);
                     Value::Null
                 } else if request.starts_with("GET /api/v2/books ") {
                     json!([
